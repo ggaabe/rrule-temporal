@@ -55,6 +55,26 @@ function expectQueriesMatchOccurrenceSet(rule: RRuleTemporal): void {
 }
 
 describe('numeric COUNT query plans', () => {
+  it.each(['1870-12-31', '1969-12-31', '2470-12-31'])('rounds nanosecond boundaries around %s', (day) => {
+    const dtstart = Temporal.ZonedDateTime.from(`${day}T23:59:59.999[UTC]`);
+    const rule = new RRuleTemporal({freq: 'DAILY', count: 10, dtstart, byHour: [0, 23], byMinute: [0, 59]});
+    const occurrences = rule.all();
+    for (const occurrence of occurrences) {
+      for (const nanoseconds of [-1, 0, 1]) {
+        const target = occurrence.add({nanoseconds});
+        for (const inclusive of [true, false]) {
+          expect(rule.next(target, inclusive)?.epochNanoseconds).toBe(
+            expectedNext(occurrences, target.epochNanoseconds, inclusive)?.epochNanoseconds,
+          );
+          expect(rule.previous(target, inclusive)?.epochNanoseconds).toBe(
+            expectedPrevious(occurrences, target.epochNanoseconds, inclusive)?.epochNanoseconds,
+          );
+        }
+      }
+    }
+    expectPlan(rule, 'daily');
+  });
+
   it('selects distant fixed-step occurrences without enumerating from DTSTART', () => {
     const dtstart = Temporal.ZonedDateTime.from('2025-01-01T00:00:00[UTC]');
     const rule = new RRuleTemporal({

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -23,6 +24,7 @@ function parseArgs(argv) {
     const value = rawValue ?? argv[index + 1];
     if (value == null) continue;
     if (rawValue == null) index += 1;
+    if (rawKey === 'baseline-root') args.baselineRoot = path.resolve(value);
     if (rawKey === 'package-root') args.packageRoot = path.resolve(value);
     if (rawKey === 'warmup-ms') args.warmupMs = Number(value);
     if (rawKey === 'sample-ms') args.sampleMs = Number(value);
@@ -55,23 +57,33 @@ function consume(result) {
   return values.length;
 }
 
-function measure(fn, config) {
-  const warmupEnd = performance.now() + config.warmupMs;
-  while (performance.now() < warmupEnd) consume(fn());
+function sample(run, durationMs) {
+  let iterations = 0;
+  const start = performance.now();
+  let now = start;
+  do {
+    consume(run());
+    iterations++;
+    now = performance.now();
+  } while (now - start < durationMs);
+  return ((now - start) * 1000) / iterations;
+}
 
-  const microsecondsPerOperation = [];
-  for (let sample = 0; sample < config.samples; sample++) {
-    let iterations = 0;
-    const start = performance.now();
-    let now = start;
-    do {
-      consume(fn());
-      iterations += 1;
-      now = performance.now();
-    } while (now - start < config.sampleMs);
-    microsecondsPerOperation.push(((now - start) * 1_000) / iterations);
+function measure(runs, config) {
+  const times = runs.map(() => []);
+  for (const run of runs) sample(run, config.warmupMs);
+  for (let round = 0; round < config.samples; round++) {
+    for (let offset = 0; offset < runs.length; offset++) {
+      const index = (round + offset) % runs.length;
+      times[index].push(sample(runs[index], config.sampleMs));
+    }
   }
-  return summarize(microsecondsPerOperation);
+  return times.map(summarize);
+}
+
+function keys(result) {
+  if (Array.isArray(result)) return result.map(String);
+  return result !== null && typeof result === 'object' ? result.toString() : result;
 }
 
 function utc(value) {
@@ -379,19 +391,24 @@ async function main() {
   const config = parseArgs(process.argv.slice(2));
   const moduleUrl = pathToFileURL(path.join(config.packageRoot, 'dist/index.js')).href;
   const {RRuleTemporal} = await import(moduleUrl);
+  const Baseline = config.baselineRoot
+    ? (await import(pathToFileURL(path.join(config.baselineRoot, 'dist/index.js')).href)).RRuleTemporal
+    : null;
   const scenarios = config.scenario ? SCENARIOS.filter((scenario) => scenario.id === config.scenario) : SCENARIOS;
   if (scenarios.length === 0) throw new Error(`Unknown scenario: ${config.scenario}`);
 
   console.log('# Query benchmark');
   console.log('');
   console.log(`Package: ${config.packageRoot}`);
+  if (Baseline) console.log(`Baseline: ${config.baselineRoot}`);
   console.log(`Node: ${process.version}`);
   console.log(
     `Warmup ${config.warmupMs} ms, sample ${config.sampleMs} ms, ${config.samples} samples; result epoch nanoseconds are checksummed.`,
   );
   console.log('');
-  console.log('| Scenario | First call | Warm median | Warm min | Warm max |');
-  console.log('| --- | ---: | ---: | ---: | ---: |');
+  const comparisonHeader = Baseline ? ' Baseline median | Speedup |' : '';
+  console.log('| Scenario | First call | Warm median | Warm min | Warm max |' + comparisonHeader);
+  console.log('| --- | ---: | ---: | ---: | ---: |' + (Baseline ? ' ---: | ---: |' : ''));
 
   for (const scenario of scenarios) {
     const first = scenario.build(RRuleTemporal);
@@ -407,9 +424,18 @@ async function main() {
     if (warmLength !== warm.expectedLength) {
       throw new Error(`${scenario.id} returned ${warmLength} values, expected ${warm.expectedLength}`);
     }
-    const stats = measure(warm.run, config);
+    const runs = [warm.run];
+    if (Baseline) {
+      const reference = scenario.build(Baseline);
+      assert.deepEqual(keys(warm.run()), keys(reference.run()), scenario.id);
+      runs.push(reference.run);
+    }
+    const [stats, baseline] = measure(runs, config);
+    const comparison = baseline
+      ? ` ${formatMicroseconds(baseline.median)} | ${(baseline.median / stats.median).toFixed(3)}x |`
+      : '';
     console.log(
-      `| ${scenario.label} | ${formatMicroseconds(firstMicroseconds)} | ${formatMicroseconds(stats.median)} | ${formatMicroseconds(stats.min)} | ${formatMicroseconds(stats.max)} |`,
+      `| ${scenario.label} | ${formatMicroseconds(firstMicroseconds)} | ${formatMicroseconds(stats.median)} | ${formatMicroseconds(stats.min)} | ${formatMicroseconds(stats.max)} |${comparison}`,
     );
   }
 

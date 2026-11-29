@@ -171,6 +171,13 @@ describe('YEARLY rules with BYYEARDAY or an ordinal BYDAY', () => {
     ).toEqual(['2010-01-05', '2010-03-01', '2010-03-02', '2010-03-03', '2010-03-04']);
   });
 
+  test('a long position list can select a single yearly occurrence', () => {
+    const dtstart = Temporal.ZonedDateTime.from('2025-01-01T00:00[UTC]');
+    const bySetPos = Array.from({length: 150_000}, (_, index) => -(150_000 - index));
+    const rule = new RRuleTemporal({freq: 'YEARLY', byYearDay: [1], byMonthDay: [1], bySetPos, count: 1, dtstart});
+    expect(rule.all().map(String)).toEqual([dtstart.toString()]);
+  });
+
   test('a BYSETPOS that no year can reach leaves no occurrences', () => {
     // At most one day a year, so there is never a 3rd or 5th candidate
     expect(

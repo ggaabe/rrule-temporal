@@ -63,6 +63,23 @@ To compare another checkout or release build with the exact same harness:
 node query.mjs --package-root=/absolute/path/to/built/package
 ```
 
+Pass a built baseline to check occurrence equality and alternate the two
+implementations for each warm sample.
+
+```bash
+node query.mjs --baseline-root=/absolute/path/to/built/baseline
+node utc.mjs --baseline-root=/absolute/path/to/built/baseline
+```
+
+The dense-rule benchmark measures construction plus the first `next()` on
+32 independent rules. It reports the heap retained with all 32 rules still
+reachable after garbage collection. Run each build in its own Node process.
+
+```bash
+node --expose-gc dense-rules.mjs /absolute/path/to/built/baseline
+node --expose-gc dense-rules.mjs
+```
+
 Profile only `rrule-temporal` on a single scenario:
 
 ```bash
@@ -70,6 +87,36 @@ npm run profile:temporal -- --scenario monthly_last_weekday_240 --tzid UTC --ite
 ```
 
 ## Latest Results
+
+### Time slots and Gregorian month filters (November 29, 2026)
+
+Measured against `da1b2d5` on an Apple M2 Max with Node 24.22.1 and the bundled
+Temporal polyfill. The dense schedules cover every second of the day. Their
+timings include rule construction and the first query after warming the shared
+time-zone data. Each other row reports a warm median on an existing rule.
+
+| Workload | Baseline | Optimized |
+| --- | ---: | ---: |
+| Dense DAILY in UTC, first `next()` | 6.45 ms | 0.047 ms |
+| Dense WEEKLY in Chicago, first `next()` | 33.04 ms | 0.039 ms |
+| YEARLY last weekday, generate 1,000 occurrences | 19.67 ms | 3.33 ms |
+| MONTHLY last weekday, distant `next()` at COUNT 9,000 | 19.93 µs | 4.61 µs |
+
+Holding 32 queried dense DAILY rules in UTC added 28.21 MiB to the live heap
+on the baseline and 0.26 MiB on the optimized build. Dense rules index their
+hour, minute and second lists directly. Short schedules keep up to 32 offsets.
+Each Gregorian rule needs at most 28 month patterns for its BYDAY and BYMONTHDAY
+filters. A separate test keeps 256 dense rules live under a 64 MiB V8 old-space
+limit. In a second test, each backend discarded 3,600 rules in batches and
+garbage collection reclaimed all 360 sampled rules.
+
+Two weekly `all()` workloads took longer in both isolated Node 24 runs.
+Generating 780 Monday, Wednesday and Friday occurrences in Chicago took
+2–3% longer. Generating 1,000 UTC occurrences at two times on those days took
+3–4% longer. Both workloads ran faster with native Temporal on Node 26.
+
+The [full measurements](results/engine-2026-11-29.json) include native Temporal,
+the comparison workloads, sample ranges and isolated reruns.
 
 ### Queries without COUNT and sub-daily rules (v2.2.7)
 
