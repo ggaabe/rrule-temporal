@@ -1,6 +1,24 @@
 import {parse, assertDates} from './helpers';
 
 describe('Monthly BYSETPOS regressions', () => {
+  it('keeps ordinal weekdays and signed month days aligned over a Gregorian cycle', () => {
+    const rule = parse(
+      'DTSTART:19000101T120000Z\nRRULE:FREQ=MONTHLY;BYDAY=1MO,-1FR;BYMONTHDAY=1,2,3,-1,-2,-3;UNTIL=22991231T235959Z',
+    );
+    const expected: number[] = [];
+    for (let year = 1900; year < 2300; year++) {
+      for (let month = 0; month < 12; month++) {
+        const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+        for (const day of [1, 2, 3, lastDay - 2, lastDay - 1, lastDay]) {
+          const epoch = Date.UTC(year, month, day, 12);
+          const weekday = new Date(epoch).getUTCDay();
+          if ((day <= 3 && weekday === 1) || (day >= lastDay - 2 && weekday === 5)) expected.push(epoch);
+        }
+      }
+    }
+    expect(rule.all().map((date) => date.epochMilliseconds)).toEqual(expected);
+  });
+
   it('keeps last-weekday monthly selection in UTC', () => {
     const rule = parse(`DTSTART;TZID=UTC:20250101T120000
 RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=4`.trim());

@@ -25,6 +25,25 @@ describe('BYSETPOS on numeric fast paths', () => {
   );
 
   describe('omits a skipped candidate before ranking', () => {
+    it.each([
+      ['Australia/Lord_Howe', '20250901', '2025-10-01', 'BYMONTHDAY=5;BYHOUR=2,4', '2025-10-05T04:00'],
+      ['America/Toronto', '19190101', '1919-03-01', 'BYMONTHDAY=31;BYHOUR=0,1', '1919-03-31T01:00'],
+    ])('ranks multiple slots across a partial-hour gap in %s', (zone, start, month, fields, expectedLocal) => {
+      // Lord Howe skips 02:00 to 02:30. Toronto's 1919 gap crosses midnight
+      // and skips 00:00 to 00:30 on the 31st. In both cases the second valid
+      // slot is different even though the nominal second slot exists.
+      const text = `DTSTART;TZID=${zone}:${start}T000000\nRRULE:FREQ=MONTHLY;${fields};BYMINUTE=30,0;BYSETPOS=2`;
+      const from = Temporal.ZonedDateTime.from(`${month}T00:00[${zone}]`);
+      const end = from.add({months: 1});
+      const expected = Temporal.ZonedDateTime.from(`${expectedLocal}[${zone}]`).toString();
+      for (const suffix of ['', ';COUNT=5']) {
+        const rule = new RRuleTemporal({rruleString: text + suffix});
+        expect(String(rule.next(from))).toBe(expected);
+        expect(String(rule.previous(end))).toBe(expected);
+        expect(dates(rule.between(from, end))).toEqual([expected]);
+      }
+    });
+
     // US DST starts on 2026-03-08, the second Sunday, so 02:00 does not exist
     // then: the third Sunday at 02:00 that exists is March 22, not March 15.
     const rruleString = 'DTSTART;TZID=America/Chicago:20260101T090000\nRRULE:FREQ=MONTHLY;BYDAY=SU;BYSETPOS=3;BYHOUR=2';

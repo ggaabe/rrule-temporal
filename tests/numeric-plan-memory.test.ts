@@ -82,14 +82,14 @@ function expectSameAnswers(options: RRuleOptions, kind: string, probes: Temporal
 
 describe('numeric plans that never materialize a period', () => {
   test('many dense rules of every frequency keep their plans in a 64 MiB heap', () => {
-    // Holding each period's candidates takes tens of megabytes per rule for these.
+    // Even just the 86,400 slots in a day would exceed this heap across these live rules.
     const fixture = fileURLToPath(new URL('./fixtures/many-dense-rules-child.mjs', import.meta.url));
-    const output = execFileSync(process.execPath, ['--max-old-space-size=64', fixture, '8'], {
+    const output = execFileSync(process.execPath, ['--max-old-space-size=64', fixture, '64'], {
       encoding: 'utf8',
       timeout: 20_000,
     });
 
-    expect(output).toBe('32');
+    expect(output).toBe('256');
   });
 
   test.each([
@@ -175,6 +175,22 @@ describe('numeric plans that never materialize a period', () => {
       },
       'weekly',
     ],
+    ...['2025-01-08', '2025-03-08'].map(
+      (day) =>
+        [
+          `WEEKLY with a dense partial first week in Chicago starting ${day}`,
+          {
+            freq: 'WEEKLY',
+            count: 400,
+            byDay: ['MO', 'WE', 'SA', 'SU'],
+            byHour: [1, 4, 20],
+            byMinute: [1, 10, 45, 59],
+            bySecond: [3, 55],
+            dtstart: Temporal.ZonedDateTime.from(`${day}T20:10:54.321[America/Chicago]`),
+          },
+          'weekly',
+        ] as const,
+    ),
     [
       'DAILY with weekdays',
       {

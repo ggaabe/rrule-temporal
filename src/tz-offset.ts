@@ -204,13 +204,16 @@ export class ZoneOffsetResolver {
   }
 
   /**
-   * True if the given wall-clock time of day can fall inside a DST gap for
-   * any transition within [fromEpochMs, toEpochMs]. Used by fast paths to
-   * detect rules whose nominal local time may be skipped by a transition —
-   * those defer to the general engine, whose cursor-chaining semantics
-   * across gaps are the observable behavior.
+   * True if any supplied wall-clock time of day can fall inside a DST gap for
+   * any transition within [fromEpochMs, toEpochMs]. A skipped time changes
+   * candidate ranks. Callers defer to checked generation to omit it before
+   * applying BYSETPOS or COUNT.
    */
-  timeOfDayMayHitGap(timeOfDayMs: number, fromEpochMs: number, toEpochMs: number): boolean {
+  timeOfDayMayHitGap(
+    times: number | {firstAtOrAfter(offset: number): number},
+    fromEpochMs: number,
+    toEpochMs: number,
+  ): boolean {
     if (this.fixedOffsetMs !== null) return false;
     this.ensureCoverage(fromEpochMs, toEpochMs);
     const transitions = this.transitions;
@@ -228,10 +231,15 @@ export class ZoneOffsetResolver {
       const gapMs = offsetAfter - offsetBefore;
       if (gapMs <= 0) continue; // fall-back transitions create folds, not gaps
       const gapStartTod = (((transition + offsetBefore) % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY;
-      const delta = timeOfDayMs - gapStartTod;
-      // Modular comparison so gap windows crossing midnight are handled.
-      const within = delta >= 0 ? delta < gapMs : delta + MS_PER_DAY < gapMs;
-      if (within) return true;
+      // Test the first slot at or after the start, including tomorrow's first
+      // slot when the gap crosses midnight. The gap's end is exclusive.
+      const firstSlot =
+        typeof times === 'number'
+          ? times < gapStartTod
+            ? times + MS_PER_DAY
+            : times
+          : times.firstAtOrAfter(gapStartTod);
+      if (firstSlot < gapStartTod + gapMs) return true;
     }
     return false;
   }

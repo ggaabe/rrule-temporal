@@ -1,0 +1,2129 @@
+{
+  "date": "2026-11-29",
+  "hardware": "Apple M2 Max, macOS arm64",
+  "baselineCommit": "da1b2d5ca552c128b24a36d7194b6ba90b3dc0a7",
+  "sourceBlobs": {
+    "src/RRuleTemporal.ts": "08cce0ac8ecb61b5c064e80ef36e69ce5a52e96b",
+    "src/tz-offset.ts": "f2fdc8544b9ad042777f39a5e97ba679097c3e13"
+  },
+  "method": {
+    "generation": "The utc.mjs harness compares complete outputs for all 38 scenarios before timing uncached generation. Both comparison harnesses take --baseline-root.",
+    "queries": "The query.mjs harness compares outputs for all 21 scenarios before timing warmed queries. Sample order alternates for both suites. A speedup below 1 is a slower candidate.",
+    "dense": "benchmarks/dense-rules.mjs, five fresh processes per build with --expose-gc and alternating build order. Each trial times construction plus first next() for 32 independent rules after warming the runtime and zone. Retained bytes are the heapUsed increase after full GC while all 32 remain reachable.",
+    "extraChecks": "Seeded Gregorian RFC oracle, window and period comparisons, plus 125 cases per numeric test family on each backend. Rule lifetime samples weak references after collection in batches of 300 discarded rules, with a 64 MiB old-space limit.",
+    "isolatedRemeasurements": "For each initial speedup below 0.965 and for the Node 24 two-slot UTC weekly generator, repeat just that workload in two fresh processes, reversing the package order for the second process. Each uses a 275 ms warmup and seven alternating 260 ms samples per implementation. Times are per call and speedups use baseline divided by candidate in both orders."
+  },
+  "tests": {
+    "20.20.2": 1750,
+    "24.22.1": 1750,
+    "26.7.0": 1750
+  },
+  "node24.22.1-polyfill": {
+    "warmSamples": 7,
+    "sampleMs": 180,
+    "warmupMs": 180,
+    "dense": [
+      {
+        "zone": "UTC",
+        "frequency": "DAILY",
+        "baseline": {
+          "msPerRuleMedian": 6.445193,
+          "retainedBytesMedian": 29582480,
+          "msPerRuleTrials": [
+            6.299366,
+            6.528857,
+            6.366794,
+            6.445193,
+            6.455592
+          ],
+          "retainedBytesTrials": [
+            29582328,
+            29582480,
+            29582440,
+            29582696,
+            29582480
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.047376,
+          "retainedBytesMedian": 274512,
+          "msPerRuleTrials": [
+            0.047376,
+            0.046863,
+            0.048092,
+            0.05,
+            0.043349
+          ],
+          "retainedBytesTrials": [
+            274512,
+            275640,
+            274512,
+            274480,
+            276704
+          ]
+        },
+        "speedup": 136.043
+      },
+      {
+        "zone": "UTC",
+        "frequency": "WEEKLY",
+        "baseline": {
+          "msPerRuleMedian": 6.532319,
+          "retainedBytesMedian": 29447520,
+          "msPerRuleTrials": [
+            6.336685,
+            6.425949,
+            6.612557,
+            6.532319,
+            6.601904
+          ],
+          "retainedBytesTrials": [
+            29447200,
+            29447472,
+            29447528,
+            29447520,
+            29447520
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.03525,
+          "retainedBytesMedian": 124104,
+          "msPerRuleTrials": [
+            0.032526,
+            0.038372,
+            0.038068,
+            0.03525,
+            0.034129
+          ],
+          "retainedBytesTrials": [
+            129224,
+            -337824,
+            124104,
+            128552,
+            -123968
+          ]
+        },
+        "speedup": 185.314
+      },
+      {
+        "zone": "America/Chicago",
+        "frequency": "DAILY",
+        "baseline": {
+          "msPerRuleMedian": 11.750543,
+          "retainedBytesMedian": 29432304,
+          "msPerRuleTrials": [
+            11.65501,
+            11.492551,
+            11.820914,
+            11.750543,
+            11.844887
+          ],
+          "retainedBytesTrials": [
+            29428696,
+            29434288,
+            29432304,
+            29432344,
+            29428632
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.042684,
+          "retainedBytesMedian": 109464,
+          "msPerRuleTrials": [
+            0.042684,
+            0.043038,
+            0.045542,
+            0.040573,
+            0.042353
+          ],
+          "retainedBytesTrials": [
+            109464,
+            109464,
+            109464,
+            105736,
+            109464
+          ]
+        },
+        "speedup": 275.292
+      },
+      {
+        "zone": "America/Chicago",
+        "frequency": "WEEKLY",
+        "baseline": {
+          "msPerRuleMedian": 33.043203,
+          "retainedBytesMedian": 29432024,
+          "msPerRuleTrials": [
+            33.043203,
+            33.177581,
+            32.50277,
+            32.4264,
+            33.592426
+          ],
+          "retainedBytesTrials": [
+            29432024,
+            29432080,
+            29432024,
+            29431960,
+            29431696
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.039329,
+          "retainedBytesMedian": 121704,
+          "msPerRuleTrials": [
+            0.037645,
+            0.044539,
+            0.039329,
+            0.038311,
+            0.04112
+          ],
+          "retainedBytesTrials": [
+            122896,
+            121704,
+            122808,
+            121704,
+            -216152
+          ]
+        },
+        "speedup": 840.174
+      }
+    ],
+    "generation": [
+      {
+        "id": "yearly_last_weekday_1000",
+        "count": 1000,
+        "baselineMs": 19.674121,
+        "candidateMs": 3.325171,
+        "speedup": 5.917,
+        "baselineRangeMs": [
+          18.978558,
+          20.172625
+        ],
+        "candidateRangeMs": [
+          3.216207,
+          3.398175
+        ]
+      },
+      {
+        "id": "yearly_dates_1000",
+        "count": 1000,
+        "baselineMs": 1.189941,
+        "candidateMs": 1.147625,
+        "speedup": 1.037,
+        "baselineRangeMs": [
+          1.15304,
+          1.244
+        ],
+        "candidateRangeMs": [
+          1.135689,
+          1.19394
+        ]
+      },
+      {
+        "id": "monthly_slots_1000",
+        "count": 1000,
+        "baselineMs": 1.042104,
+        "candidateMs": 0.990314,
+        "speedup": 1.052,
+        "baselineRangeMs": [
+          1.002756,
+          1.086512
+        ],
+        "candidateRangeMs": [
+          0.966228,
+          1.050976
+        ]
+      },
+      {
+        "id": "monthly_slot_positions_240",
+        "count": 240,
+        "baselineMs": 0.576771,
+        "candidateMs": 0.40798,
+        "speedup": 1.414,
+        "baselineRangeMs": [
+          0.564554,
+          0.58352
+        ],
+        "candidateRangeMs": [
+          0.403599,
+          0.428947
+        ]
+      },
+      {
+        "id": "yearly_dense_positions_2",
+        "count": 2,
+        "baselineMs": 0.021492,
+        "candidateMs": 0.005549,
+        "speedup": 3.873,
+        "baselineRangeMs": [
+          0.021381,
+          0.021795
+        ],
+        "candidateRangeMs": [
+          0.00532,
+          0.00568
+        ]
+      },
+      {
+        "id": "daily_exdate_1000",
+        "count": 999,
+        "baselineMs": 0.61855,
+        "candidateMs": 0.571967,
+        "speedup": 1.081,
+        "baselineRangeMs": [
+          0.533249,
+          0.634084
+        ],
+        "candidateRangeMs": [
+          0.530271,
+          0.681486
+        ]
+      },
+      {
+        "id": "secondly_exdate_3600",
+        "count": 3600,
+        "baselineMs": 2.271043,
+        "candidateMs": 2.294937,
+        "speedup": 0.99,
+        "baselineRangeMs": [
+          2.14689,
+          2.815446
+        ],
+        "candidateRangeMs": [
+          2.158208,
+          2.482021
+        ]
+      },
+      {
+        "id": "daily_exdate_chicago_1000",
+        "count": 999,
+        "baselineMs": 1.413423,
+        "candidateMs": 1.324033,
+        "speedup": 1.068,
+        "baselineRangeMs": [
+          1.374088,
+          1.483937
+        ],
+        "candidateRangeMs": [
+          1.304875,
+          1.36559
+        ]
+      },
+      {
+        "id": "weekly_exdate_1000",
+        "count": 1000,
+        "baselineMs": 0.689395,
+        "candidateMs": 0.595693,
+        "speedup": 1.157,
+        "baselineRangeMs": [
+          0.655254,
+          0.709419
+        ],
+        "candidateRangeMs": [
+          0.553535,
+          0.652402
+        ]
+      },
+      {
+        "id": "hourly_weekdays_1000",
+        "count": 1000,
+        "baselineMs": 1.184148,
+        "candidateMs": 1.207609,
+        "speedup": 0.981,
+        "baselineRangeMs": [
+          1.16204,
+          1.261967
+        ],
+        "candidateRangeMs": [
+          1.113002,
+          1.269112
+        ]
+      },
+      {
+        "id": "hourly_quarter_hours_1000",
+        "count": 1000,
+        "baselineMs": 1.127299,
+        "candidateMs": 1.12351,
+        "speedup": 1.003,
+        "baselineRangeMs": [
+          1.071738,
+          1.164706
+        ],
+        "candidateRangeMs": [
+          1.101739,
+          1.180536
+        ]
+      },
+      {
+        "id": "minutely_business_quarter_hours_1000",
+        "count": 1000,
+        "baselineMs": 1.305983,
+        "candidateMs": 1.291036,
+        "speedup": 1.012,
+        "baselineRangeMs": [
+          1.234416,
+          1.350066
+        ],
+        "candidateRangeMs": [
+          1.241763,
+          1.347266
+        ]
+      },
+      {
+        "id": "secondly_first_minute_1000",
+        "count": 1000,
+        "baselineMs": 1.065663,
+        "candidateMs": 1.066602,
+        "speedup": 0.999,
+        "baselineRangeMs": [
+          1.034885,
+          1.132234
+        ],
+        "candidateRangeMs": [
+          1.043628,
+          1.133035
+        ]
+      },
+      {
+        "id": "hourly_weekdays_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.977649,
+        "candidateMs": 1.970688,
+        "speedup": 1.004,
+        "baselineRangeMs": [
+          1.871614,
+          2.037088
+        ],
+        "candidateRangeMs": [
+          1.937796,
+          2.052176
+        ]
+      },
+      {
+        "id": "hourly_quarter_hours_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.845546,
+        "candidateMs": 1.856979,
+        "speedup": 0.994,
+        "baselineRangeMs": [
+          1.784535,
+          1.87673
+        ],
+        "candidateRangeMs": [
+          1.752793,
+          1.927818
+        ]
+      },
+      {
+        "id": "minutely_business_quarter_hours_chicago_1000",
+        "count": 1000,
+        "baselineMs": 2.172211,
+        "candidateMs": 2.134321,
+        "speedup": 1.018,
+        "baselineRangeMs": [
+          2.050111,
+          2.245761
+        ],
+        "candidateRangeMs": [
+          2.09458,
+          2.226843
+        ]
+      },
+      {
+        "id": "secondly_first_minute_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.822079,
+        "candidateMs": 1.812608,
+        "speedup": 1.005,
+        "baselineRangeMs": [
+          1.703381,
+          1.927243
+        ],
+        "candidateRangeMs": [
+          1.743313,
+          1.953684
+        ]
+      },
+      {
+        "id": "yearly_callback_first_3",
+        "count": 3,
+        "baselineMs": 0.080113,
+        "candidateMs": 0.015102,
+        "speedup": 5.305,
+        "baselineRangeMs": [
+          0.078379,
+          0.080793
+        ],
+        "candidateRangeMs": [
+          0.014877,
+          0.015602
+        ]
+      },
+      {
+        "id": "daily_30_UTC",
+        "count": 30,
+        "baselineMs": 0.016098,
+        "candidateMs": 0.017028,
+        "speedup": 0.945,
+        "baselineRangeMs": [
+          0.015319,
+          0.017558
+        ],
+        "candidateRangeMs": [
+          0.016067,
+          0.018415
+        ]
+      },
+      {
+        "id": "daily_30_America/Chicago",
+        "count": 30,
+        "baselineMs": 0.038643,
+        "candidateMs": 0.038536,
+        "speedup": 1.003,
+        "baselineRangeMs": [
+          0.037022,
+          0.042618
+        ],
+        "candidateRangeMs": [
+          0.036287,
+          0.040757
+        ]
+      },
+      {
+        "id": "daily_weekdays_520_UTC",
+        "count": 520,
+        "baselineMs": 0.308526,
+        "candidateMs": 0.302068,
+        "speedup": 1.021,
+        "baselineRangeMs": [
+          0.298219,
+          0.318344
+        ],
+        "candidateRangeMs": [
+          0.273242,
+          0.327705
+        ]
+      },
+      {
+        "id": "daily_weekdays_520_America/Chicago",
+        "count": 520,
+        "baselineMs": 0.648799,
+        "candidateMs": 0.659522,
+        "speedup": 0.984,
+        "baselineRangeMs": [
+          0.623662,
+          0.688177
+        ],
+        "candidateRangeMs": [
+          0.639477,
+          0.711358
+        ]
+      },
+      {
+        "id": "daily_time_slots_1000_UTC",
+        "count": 1000,
+        "baselineMs": 0.57705,
+        "candidateMs": 0.525589,
+        "speedup": 1.098,
+        "baselineRangeMs": [
+          0.530993,
+          0.592716
+        ],
+        "candidateRangeMs": [
+          0.496205,
+          0.577794
+        ]
+      },
+      {
+        "id": "daily_time_slots_1000_America/Chicago",
+        "count": 1000,
+        "baselineMs": 1.264624,
+        "candidateMs": 1.252286,
+        "speedup": 1.01,
+        "baselineRangeMs": [
+          1.2098,
+          1.291206
+        ],
+        "candidateRangeMs": [
+          1.204369,
+          1.381997
+        ]
+      },
+      {
+        "id": "hourly_720_UTC",
+        "count": 720,
+        "baselineMs": 0.426632,
+        "candidateMs": 0.385671,
+        "speedup": 1.106,
+        "baselineRangeMs": [
+          0.406466,
+          0.440812
+        ],
+        "candidateRangeMs": [
+          0.327911,
+          0.431129
+        ]
+      },
+      {
+        "id": "hourly_720_America/Chicago",
+        "count": 720,
+        "baselineMs": 0.970619,
+        "candidateMs": 0.970672,
+        "speedup": 1.0,
+        "baselineRangeMs": [
+          0.878274,
+          1.051726
+        ],
+        "candidateRangeMs": [
+          0.884319,
+          1.006368
+        ]
+      },
+      {
+        "id": "minutely_1440_UTC",
+        "count": 1440,
+        "baselineMs": 0.826788,
+        "candidateMs": 0.787783,
+        "speedup": 1.05,
+        "baselineRangeMs": [
+          0.766115,
+          0.866989
+        ],
+        "candidateRangeMs": [
+          0.760323,
+          0.807661
+        ]
+      },
+      {
+        "id": "minutely_1440_America/Chicago",
+        "count": 1440,
+        "baselineMs": 1.759659,
+        "candidateMs": 1.813793,
+        "speedup": 0.97,
+        "baselineRangeMs": [
+          1.685505,
+          1.857466
+        ],
+        "candidateRangeMs": [
+          1.76592,
+          1.916116
+        ]
+      },
+      {
+        "id": "secondly_3600_UTC",
+        "count": 3600,
+        "baselineMs": 2.083026,
+        "candidateMs": 1.909944,
+        "speedup": 1.091,
+        "baselineRangeMs": [
+          2.013306,
+          2.19847
+        ],
+        "candidateRangeMs": [
+          1.801116,
+          2.059027
+        ]
+      },
+      {
+        "id": "secondly_3600_America/Chicago",
+        "count": 3600,
+        "baselineMs": 4.486446,
+        "candidateMs": 4.628898,
+        "speedup": 0.969,
+        "baselineRangeMs": [
+          4.191544,
+          4.833709
+        ],
+        "candidateRangeMs": [
+          4.306764,
+          4.895376
+        ]
+      },
+      {
+        "id": "weekly_mwf_780_UTC",
+        "count": 780,
+        "baselineMs": 0.461564,
+        "candidateMs": 0.426035,
+        "speedup": 1.083,
+        "baselineRangeMs": [
+          0.429842,
+          0.519394
+        ],
+        "candidateRangeMs": [
+          0.38559,
+          0.46029
+        ]
+      },
+      {
+        "id": "weekly_mwf_780_America/Chicago",
+        "count": 780,
+        "baselineMs": 0.957823,
+        "candidateMs": 1.035819,
+        "speedup": 0.925,
+        "baselineRangeMs": [
+          0.913472,
+          0.997705
+        ],
+        "candidateRangeMs": [
+          0.997771,
+          1.085023
+        ]
+      },
+      {
+        "id": "weekly_time_slots_1000_UTC",
+        "count": 1000,
+        "baselineMs": 0.582875,
+        "candidateMs": 0.568475,
+        "speedup": 1.025,
+        "baselineRangeMs": [
+          0.539775,
+          0.615133
+        ],
+        "candidateRangeMs": [
+          0.539043,
+          0.608873
+        ]
+      },
+      {
+        "id": "weekly_time_slots_1000_America/Chicago",
+        "count": 1000,
+        "baselineMs": 1.276984,
+        "candidateMs": 1.334294,
+        "speedup": 0.957,
+        "baselineRangeMs": [
+          1.233137,
+          1.308735
+        ],
+        "candidateRangeMs": [
+          1.254271,
+          1.430013
+        ]
+      },
+      {
+        "id": "monthly_last_weekday_240_UTC",
+        "count": 240,
+        "baselineMs": 0.48371,
+        "candidateMs": 0.150676,
+        "speedup": 3.21,
+        "baselineRangeMs": [
+          0.447054,
+          0.492778
+        ],
+        "candidateRangeMs": [
+          0.137856,
+          0.167373
+        ]
+      },
+      {
+        "id": "monthly_last_weekday_240_America/Chicago",
+        "count": 240,
+        "baselineMs": 0.640708,
+        "candidateMs": 0.365157,
+        "speedup": 1.755,
+        "baselineRangeMs": [
+          0.628847,
+          0.697049
+        ],
+        "candidateRangeMs": [
+          0.326122,
+          0.374702
+        ]
+      },
+      {
+        "id": "monthly_first_last_weekday_480_UTC",
+        "count": 480,
+        "baselineMs": 0.629652,
+        "candidateMs": 0.305813,
+        "speedup": 2.059,
+        "baselineRangeMs": [
+          0.60239,
+          0.681972
+        ],
+        "candidateRangeMs": [
+          0.296403,
+          0.324413
+        ]
+      },
+      {
+        "id": "monthly_first_last_weekday_480_America/Chicago",
+        "count": 480,
+        "baselineMs": 0.966262,
+        "candidateMs": 0.675282,
+        "speedup": 1.431,
+        "baselineRangeMs": [
+          0.932773,
+          1.008392
+        ],
+        "candidateRangeMs": [
+          0.655656,
+          0.729653
+        ]
+      }
+    ],
+    "queries": [
+      {
+        "scenario": "SECONDLY next, COUNT 128, rank 63",
+        "baselineUs": 0.43,
+        "candidateUs": 0.43,
+        "speedup": 1.009,
+        "candidateRangeUs": [
+          0.41,
+          0.54
+        ]
+      },
+      {
+        "scenario": "SECONDLY next, COUNT 250k, rank 200k",
+        "baselineUs": 0.46,
+        "candidateUs": 0.45,
+        "speedup": 1.032,
+        "candidateRangeUs": [
+          0.44,
+          0.48
+        ]
+      },
+      {
+        "scenario": "DAILY next, COUNT 9k, rank 8.5k, UTC",
+        "baselineUs": 1.07,
+        "candidateUs": 0.81,
+        "speedup": 1.323,
+        "candidateRangeUs": [
+          0.73,
+          1.07
+        ]
+      },
+      {
+        "scenario": "DAILY previous, COUNT 9k, rank 8.5k, Chicago",
+        "baselineUs": 2.44,
+        "candidateUs": 2.11,
+        "speedup": 1.152,
+        "candidateRangeUs": [
+          1.91,
+          2.18
+        ]
+      },
+      {
+        "scenario": "DAILY weekdays next, COUNT 9k, distant, UTC",
+        "baselineUs": 1.31,
+        "candidateUs": 1.05,
+        "speedup": 1.243,
+        "candidateRangeUs": [
+          1.01,
+          1.26
+        ]
+      },
+      {
+        "scenario": "DAILY slots narrow between, COUNT 9k, UTC",
+        "baselineUs": 5.95,
+        "candidateUs": 5.51,
+        "speedup": 1.079,
+        "candidateRangeUs": [
+          5.14,
+          5.65
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F slots next, COUNT 9k, UTC",
+        "baselineUs": 1.26,
+        "candidateUs": 1.1,
+        "speedup": 1.146,
+        "candidateRangeUs": [
+          1.01,
+          1.14
+        ]
+      },
+      {
+        "scenario": "MONTHLY last weekday next, COUNT 9k, UTC",
+        "baselineUs": 19.93,
+        "candidateUs": 4.61,
+        "speedup": 4.326,
+        "candidateRangeUs": [
+          4.54,
+          4.7
+        ]
+      },
+      {
+        "scenario": "MONTHLY last weekday next, COUNT 128, rank 63",
+        "baselineUs": 10.47,
+        "candidateUs": 2.36,
+        "speedup": 4.443,
+        "candidateRangeUs": [
+          2.28,
+          2.45
+        ]
+      },
+      {
+        "scenario": "SECONDLY occursOn, COUNT 100k, first day",
+        "baselineUs": 9.67,
+        "candidateUs": 9.81,
+        "speedup": 0.985,
+        "candidateRangeUs": [
+          9.57,
+          10.06
+        ]
+      },
+      {
+        "scenario": "DAILY RDATE/EXDATE next, COUNT 9k, rank 8.5k",
+        "baselineUs": 1.55,
+        "candidateUs": 1.3,
+        "speedup": 1.192,
+        "candidateRangeUs": [
+          1.28,
+          1.38
+        ]
+      },
+      {
+        "scenario": "YEARLY BYMONTH/BYMONTHDAY next, COUNT 9k, rank 8.5k",
+        "baselineUs": 6.0,
+        "candidateUs": 4.3,
+        "speedup": 1.396,
+        "candidateRangeUs": [
+          4.24,
+          4.39
+        ]
+      },
+      {
+        "scenario": "SECONDLY all, COUNT 3.6k, explicit Temporal output",
+        "baselineUs": 18900.0,
+        "candidateUs": 18400.0,
+        "speedup": 1.03,
+        "candidateRangeUs": [
+          17600.0,
+          21400.0
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, no end, UTC",
+        "baselineUs": 0.83,
+        "candidateUs": 0.86,
+        "speedup": 0.969,
+        "candidateRangeUs": [
+          0.81,
+          0.94
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, 40 EXDATEs, no end, Chicago",
+        "baselineUs": 1.65,
+        "candidateUs": 1.66,
+        "speedup": 0.993,
+        "candidateRangeUs": [
+          1.55,
+          1.73
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F between one month, no end, UTC",
+        "baselineUs": 8.23,
+        "candidateUs": 7.92,
+        "speedup": 1.04,
+        "candidateRangeUs": [
+          7.52,
+          8.3
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, UNTIL 2030, UTC",
+        "baselineUs": 0.95,
+        "candidateUs": 0.96,
+        "speedup": 0.989,
+        "candidateRangeUs": [
+          0.92,
+          1.01
+        ]
+      },
+      {
+        "scenario": "DAILY between one month, no end, Chicago",
+        "baselineUs": 39.72,
+        "candidateUs": 39.71,
+        "speedup": 1.0,
+        "candidateRangeUs": [
+          37.18,
+          41.12
+        ]
+      },
+      {
+        "scenario": "MONTHLY last Friday next, no end, Chicago",
+        "baselineUs": 1.65,
+        "candidateUs": 1.75,
+        "speedup": 0.944,
+        "candidateRangeUs": [
+          1.66,
+          1.8
+        ]
+      },
+      {
+        "scenario": "YEARLY previous, no end, Chicago",
+        "baselineUs": 2.42,
+        "candidateUs": 2.44,
+        "speedup": 0.99,
+        "candidateRangeUs": [
+          2.41,
+          2.59
+        ]
+      },
+      {
+        "scenario": "HOURLY every 4 hours next, no end, UTC",
+        "baselineUs": 0.8,
+        "candidateUs": 0.87,
+        "speedup": 0.918,
+        "candidateRangeUs": [
+          0.84,
+          0.9
+        ]
+      }
+    ],
+    "extraChecks": {
+      "rfc": {
+        "seed": 112926,
+        "rules": 480,
+        "checks": 9600
+      },
+      "period": {
+        "seed": 112926,
+        "casesPerFrequency": 100,
+        "checks": 63736,
+        "planned": 32909
+      },
+      "window": {
+        "seed": 112926,
+        "casesPerFrequency": 125,
+        "totalRules": 875,
+        "checks": 31500
+      }
+    },
+    "ruleLifetime": {
+      "created": 3600,
+      "sampledCollected": 360,
+      "heaps": [
+        5677272,
+        5914016,
+        6010000,
+        6001368,
+        6065008,
+        6094080,
+        6091488,
+        6091016,
+        6101872,
+        6095216,
+        6125120,
+        6130624
+      ],
+      "oldSpaceMiB": 64
+    },
+    "distinctRDates": {
+      "node": "v24.22.1",
+      "descendingDistinctRDates": 150000,
+      "allVerified": 150000,
+      "streamedVerified": 150000
+    }
+  },
+  "node26.7.0-native": {
+    "warmSamples": 5,
+    "sampleMs": 150,
+    "warmupMs": 160,
+    "dense": [
+      {
+        "zone": "UTC",
+        "frequency": "DAILY",
+        "baseline": {
+          "msPerRuleMedian": 4.56878,
+          "retainedBytesMedian": 29553688,
+          "msPerRuleTrials": [
+            4.546935,
+            4.56878,
+            4.557276,
+            4.580475,
+            4.599594
+          ],
+          "retainedBytesTrials": [
+            29553688,
+            29553688,
+            29553512,
+            29553648,
+            29553688
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.038646,
+          "retainedBytesMedian": 247040,
+          "msPerRuleTrials": [
+            0.038646,
+            0.035003,
+            0.035133,
+            0.042552,
+            0.038671
+          ],
+          "retainedBytesTrials": [
+            247040,
+            247008,
+            249504,
+            246928,
+            249376
+          ]
+        },
+        "speedup": 118.221
+      },
+      {
+        "zone": "UTC",
+        "frequency": "WEEKLY",
+        "baseline": {
+          "msPerRuleMedian": 4.446346,
+          "retainedBytesMedian": 29447816,
+          "msPerRuleTrials": [
+            4.446346,
+            4.395868,
+            4.482909,
+            4.389852,
+            4.505305
+          ],
+          "retainedBytesTrials": [
+            29447864,
+            29447816,
+            29448104,
+            29447816,
+            29447816
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.033398,
+          "retainedBytesMedian": 133584,
+          "msPerRuleTrials": [
+            0.034487,
+            0.033254,
+            0.033398,
+            0.030909,
+            0.036859
+          ],
+          "retainedBytesTrials": [
+            133848,
+            133584,
+            133848,
+            133568,
+            133584
+          ]
+        },
+        "speedup": 133.132
+      },
+      {
+        "zone": "America/Chicago",
+        "frequency": "DAILY",
+        "baseline": {
+          "msPerRuleMedian": 8.545613,
+          "retainedBytesMedian": 29427144,
+          "msPerRuleTrials": [
+            8.545613,
+            8.480339,
+            8.562792,
+            8.537957,
+            8.648695
+          ],
+          "retainedBytesTrials": [
+            29427016,
+            29426992,
+            29427144,
+            29429560,
+            29427152
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.027943,
+          "retainedBytesMedian": 101216,
+          "msPerRuleTrials": [
+            0.027943,
+            0.028898,
+            0.026398,
+            0.031074,
+            0.027591
+          ],
+          "retainedBytesTrials": [
+            101120,
+            101216,
+            101120,
+            101216,
+            101216
+          ]
+        },
+        "speedup": 305.823
+      },
+      {
+        "zone": "America/Chicago",
+        "frequency": "WEEKLY",
+        "baseline": {
+          "msPerRuleMedian": 35.973969,
+          "retainedBytesMedian": 29439000,
+          "msPerRuleTrials": [
+            35.973969,
+            35.859801,
+            36.118237,
+            35.672073,
+            35.987371
+          ],
+          "retainedBytesTrials": [
+            29439000,
+            29439000,
+            29439048,
+            29439072,
+            29439000
+          ]
+        },
+        "candidate": {
+          "msPerRuleMedian": 0.027315,
+          "retainedBytesMedian": 118216,
+          "msPerRuleTrials": [
+            0.026953,
+            0.027363,
+            0.027315,
+            0.025977,
+            0.029111
+          ],
+          "retainedBytesTrials": [
+            118248,
+            118216,
+            118248,
+            -223328,
+            115976
+          ]
+        },
+        "speedup": 1317.004
+      }
+    ],
+    "generation": [
+      {
+        "id": "yearly_last_weekday_1000",
+        "count": 1000,
+        "baselineMs": 19.931891,
+        "candidateMs": 3.356604,
+        "speedup": 5.938,
+        "baselineRangeMs": [
+          19.531854,
+          20.727813
+        ],
+        "candidateRangeMs": [
+          3.08881,
+          3.684241
+        ]
+      },
+      {
+        "id": "yearly_dates_1000",
+        "count": 1000,
+        "baselineMs": 1.431334,
+        "candidateMs": 1.178393,
+        "speedup": 1.215,
+        "baselineRangeMs": [
+          1.356785,
+          1.505345
+        ],
+        "candidateRangeMs": [
+          1.168016,
+          1.19977
+        ]
+      },
+      {
+        "id": "monthly_slots_1000",
+        "count": 1000,
+        "baselineMs": 0.963679,
+        "candidateMs": 0.948823,
+        "speedup": 1.016,
+        "baselineRangeMs": [
+          0.947089,
+          1.053856
+        ],
+        "candidateRangeMs": [
+          0.92884,
+          0.959743
+        ]
+      },
+      {
+        "id": "monthly_slot_positions_240",
+        "count": 240,
+        "baselineMs": 0.530352,
+        "candidateMs": 0.375708,
+        "speedup": 1.412,
+        "baselineRangeMs": [
+          0.513073,
+          0.564375
+        ],
+        "candidateRangeMs": [
+          0.365043,
+          0.385245
+        ]
+      },
+      {
+        "id": "yearly_dense_positions_2",
+        "count": 2,
+        "baselineMs": 0.019535,
+        "candidateMs": 0.004833,
+        "speedup": 4.042,
+        "baselineRangeMs": [
+          0.019287,
+          0.01997
+        ],
+        "candidateRangeMs": [
+          0.00477,
+          0.004897
+        ]
+      },
+      {
+        "id": "daily_exdate_1000",
+        "count": 999,
+        "baselineMs": 0.597626,
+        "candidateMs": 0.450697,
+        "speedup": 1.326,
+        "baselineRangeMs": [
+          0.566385,
+          0.622733
+        ],
+        "candidateRangeMs": [
+          0.410359,
+          0.453602
+        ]
+      },
+      {
+        "id": "secondly_exdate_3600",
+        "count": 3600,
+        "baselineMs": 2.188556,
+        "candidateMs": 1.593414,
+        "speedup": 1.374,
+        "baselineRangeMs": [
+          2.108515,
+          2.199527
+        ],
+        "candidateRangeMs": [
+          1.501697,
+          1.624483
+        ]
+      },
+      {
+        "id": "daily_exdate_chicago_1000",
+        "count": 999,
+        "baselineMs": 0.825223,
+        "candidateMs": 0.705833,
+        "speedup": 1.169,
+        "baselineRangeMs": [
+          0.799506,
+          0.879406
+        ],
+        "candidateRangeMs": [
+          0.697951,
+          0.735655
+        ]
+      },
+      {
+        "id": "weekly_exdate_1000",
+        "count": 1000,
+        "baselineMs": 0.600413,
+        "candidateMs": 0.455306,
+        "speedup": 1.319,
+        "baselineRangeMs": [
+          0.561054,
+          0.612909
+        ],
+        "candidateRangeMs": [
+          0.424285,
+          0.486474
+        ]
+      },
+      {
+        "id": "hourly_weekdays_1000",
+        "count": 1000,
+        "baselineMs": 1.167537,
+        "candidateMs": 1.112467,
+        "speedup": 1.05,
+        "baselineRangeMs": [
+          1.090339,
+          1.183064
+        ],
+        "candidateRangeMs": [
+          1.074463,
+          1.174969
+        ]
+      },
+      {
+        "id": "hourly_quarter_hours_1000",
+        "count": 1000,
+        "baselineMs": 1.09937,
+        "candidateMs": 1.097842,
+        "speedup": 1.001,
+        "baselineRangeMs": [
+          1.076456,
+          1.121977
+        ],
+        "candidateRangeMs": [
+          1.087492,
+          1.121831
+        ]
+      },
+      {
+        "id": "minutely_business_quarter_hours_1000",
+        "count": 1000,
+        "baselineMs": 1.307451,
+        "candidateMs": 1.323656,
+        "speedup": 0.988,
+        "baselineRangeMs": [
+          1.297741,
+          1.359461
+        ],
+        "candidateRangeMs": [
+          1.290457,
+          1.36485
+        ]
+      },
+      {
+        "id": "secondly_first_minute_1000",
+        "count": 1000,
+        "baselineMs": 1.094669,
+        "candidateMs": 1.084117,
+        "speedup": 1.01,
+        "baselineRangeMs": [
+          1.080592,
+          1.103284
+        ],
+        "candidateRangeMs": [
+          1.065257,
+          1.096255
+        ]
+      },
+      {
+        "id": "hourly_weekdays_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.424435,
+        "candidateMs": 1.354279,
+        "speedup": 1.052,
+        "baselineRangeMs": [
+          1.380361,
+          1.451245
+        ],
+        "candidateRangeMs": [
+          1.313648,
+          1.424427
+        ]
+      },
+      {
+        "id": "hourly_quarter_hours_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.396348,
+        "candidateMs": 1.299652,
+        "speedup": 1.074,
+        "baselineRangeMs": [
+          1.301815,
+          1.442637
+        ],
+        "candidateRangeMs": [
+          1.271547,
+          1.345844
+        ]
+      },
+      {
+        "id": "minutely_business_quarter_hours_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.612987,
+        "candidateMs": 1.5798,
+        "speedup": 1.021,
+        "baselineRangeMs": [
+          1.517731,
+          1.691633
+        ],
+        "candidateRangeMs": [
+          1.542885,
+          1.638103
+        ]
+      },
+      {
+        "id": "secondly_first_minute_chicago_1000",
+        "count": 1000,
+        "baselineMs": 1.302002,
+        "candidateMs": 1.312921,
+        "speedup": 0.992,
+        "baselineRangeMs": [
+          1.284732,
+          1.322875
+        ],
+        "candidateRangeMs": [
+          1.289676,
+          1.411591
+        ]
+      },
+      {
+        "id": "yearly_callback_first_3",
+        "count": 3,
+        "baselineMs": 0.072689,
+        "candidateMs": 0.012921,
+        "speedup": 5.626,
+        "baselineRangeMs": [
+          0.071613,
+          0.072852
+        ],
+        "candidateRangeMs": [
+          0.012845,
+          0.013109
+        ]
+      },
+      {
+        "id": "daily_30_UTC",
+        "count": 30,
+        "baselineMs": 0.014376,
+        "candidateMs": 0.012611,
+        "speedup": 1.14,
+        "baselineRangeMs": [
+          0.014098,
+          0.016016
+        ],
+        "candidateRangeMs": [
+          0.012471,
+          0.012737
+        ]
+      },
+      {
+        "id": "daily_30_America/Chicago",
+        "count": 30,
+        "baselineMs": 0.02334,
+        "candidateMs": 0.0207,
+        "speedup": 1.128,
+        "baselineRangeMs": [
+          0.021759,
+          0.023558
+        ],
+        "candidateRangeMs": [
+          0.020561,
+          0.020801
+        ]
+      },
+      {
+        "id": "daily_weekdays_520_UTC",
+        "count": 520,
+        "baselineMs": 0.275196,
+        "candidateMs": 0.214865,
+        "speedup": 1.281,
+        "baselineRangeMs": [
+          0.248906,
+          0.287073
+        ],
+        "candidateRangeMs": [
+          0.190372,
+          0.221347
+        ]
+      },
+      {
+        "id": "daily_weekdays_520_America/Chicago",
+        "count": 520,
+        "baselineMs": 0.395103,
+        "candidateMs": 0.356013,
+        "speedup": 1.11,
+        "baselineRangeMs": [
+          0.36784,
+          0.399583
+        ],
+        "candidateRangeMs": [
+          0.325788,
+          0.359773
+        ]
+      },
+      {
+        "id": "daily_time_slots_1000_UTC",
+        "count": 1000,
+        "baselineMs": 0.52525,
+        "candidateMs": 0.359202,
+        "speedup": 1.462,
+        "baselineRangeMs": [
+          0.505083,
+          0.542734
+        ],
+        "candidateRangeMs": [
+          0.354474,
+          0.402205
+        ]
+      },
+      {
+        "id": "daily_time_slots_1000_America/Chicago",
+        "count": 1000,
+        "baselineMs": 0.703548,
+        "candidateMs": 0.674385,
+        "speedup": 1.043,
+        "baselineRangeMs": [
+          0.698399,
+          0.76148
+        ],
+        "candidateRangeMs": [
+          0.664637,
+          0.677505
+        ]
+      },
+      {
+        "id": "hourly_720_UTC",
+        "count": 720,
+        "baselineMs": 0.37107,
+        "candidateMs": 0.291989,
+        "speedup": 1.271,
+        "baselineRangeMs": [
+          0.323834,
+          0.384044
+        ],
+        "candidateRangeMs": [
+          0.250518,
+          0.295668
+        ]
+      },
+      {
+        "id": "hourly_720_America/Chicago",
+        "count": 720,
+        "baselineMs": 0.608409,
+        "candidateMs": 0.544261,
+        "speedup": 1.118,
+        "baselineRangeMs": [
+          0.600877,
+          0.698819
+        ],
+        "candidateRangeMs": [
+          0.527612,
+          0.550562
+        ]
+      },
+      {
+        "id": "minutely_1440_UTC",
+        "count": 1440,
+        "baselineMs": 0.783719,
+        "candidateMs": 0.614613,
+        "speedup": 1.275,
+        "baselineRangeMs": [
+          0.701489,
+          0.820277
+        ],
+        "candidateRangeMs": [
+          0.538857,
+          0.646946
+        ]
+      },
+      {
+        "id": "minutely_1440_America/Chicago",
+        "count": 1440,
+        "baselineMs": 1.058335,
+        "candidateMs": 0.929759,
+        "speedup": 1.138,
+        "baselineRangeMs": [
+          1.042564,
+          1.09655
+        ],
+        "candidateRangeMs": [
+          0.901169,
+          1.025651
+        ]
+      },
+      {
+        "id": "secondly_3600_UTC",
+        "count": 3600,
+        "baselineMs": 1.896153,
+        "candidateMs": 1.532178,
+        "speedup": 1.238,
+        "baselineRangeMs": [
+          1.719808,
+          2.113474
+        ],
+        "candidateRangeMs": [
+          1.345769,
+          1.602565
+        ]
+      },
+      {
+        "id": "secondly_3600_America/Chicago",
+        "count": 3600,
+        "baselineMs": 2.633693,
+        "candidateMs": 2.246347,
+        "speedup": 1.172,
+        "baselineRangeMs": [
+          2.567194,
+          3.012321
+        ],
+        "candidateRangeMs": [
+          2.215288,
+          2.298237
+        ]
+      },
+      {
+        "id": "weekly_mwf_780_UTC",
+        "count": 780,
+        "baselineMs": 0.402775,
+        "candidateMs": 0.350192,
+        "speedup": 1.15,
+        "baselineRangeMs": [
+          0.37755,
+          0.445325
+        ],
+        "candidateRangeMs": [
+          0.298013,
+          0.353772
+        ]
+      },
+      {
+        "id": "weekly_mwf_780_America/Chicago",
+        "count": 780,
+        "baselineMs": 0.63728,
+        "candidateMs": 0.548094,
+        "speedup": 1.163,
+        "baselineRangeMs": [
+          0.587195,
+          0.658408
+        ],
+        "candidateRangeMs": [
+          0.523322,
+          0.577839
+        ]
+      },
+      {
+        "id": "weekly_time_slots_1000_UTC",
+        "count": 1000,
+        "baselineMs": 0.575665,
+        "candidateMs": 0.440924,
+        "speedup": 1.306,
+        "baselineRangeMs": [
+          0.516862,
+          0.582809
+        ],
+        "candidateRangeMs": [
+          0.393773,
+          0.455378
+        ]
+      },
+      {
+        "id": "weekly_time_slots_1000_America/Chicago",
+        "count": 1000,
+        "baselineMs": 0.813084,
+        "candidateMs": 0.748741,
+        "speedup": 1.086,
+        "baselineRangeMs": [
+          0.754808,
+          0.855593
+        ],
+        "candidateRangeMs": [
+          0.691308,
+          0.755088
+        ]
+      },
+      {
+        "id": "monthly_last_weekday_240_UTC",
+        "count": 240,
+        "baselineMs": 0.471679,
+        "candidateMs": 0.128779,
+        "speedup": 3.663,
+        "baselineRangeMs": [
+          0.435856,
+          0.476496
+        ],
+        "candidateRangeMs": [
+          0.127882,
+          0.13863
+        ]
+      },
+      {
+        "id": "monthly_last_weekday_240_America/Chicago",
+        "count": 240,
+        "baselineMs": 0.534582,
+        "candidateMs": 0.216642,
+        "speedup": 2.468,
+        "baselineRangeMs": [
+          0.529668,
+          0.54363
+        ],
+        "candidateRangeMs": [
+          0.210934,
+          0.22694
+        ]
+      },
+      {
+        "id": "monthly_first_last_weekday_480_UTC",
+        "count": 480,
+        "baselineMs": 0.610325,
+        "candidateMs": 0.284287,
+        "speedup": 2.147,
+        "baselineRangeMs": [
+          0.608153,
+          0.661388
+        ],
+        "candidateRangeMs": [
+          0.281714,
+          0.287946
+        ]
+      },
+      {
+        "id": "monthly_first_last_weekday_480_America/Chicago",
+        "count": 480,
+        "baselineMs": 0.765819,
+        "candidateMs": 0.427486,
+        "speedup": 1.791,
+        "baselineRangeMs": [
+          0.750307,
+          0.781943
+        ],
+        "candidateRangeMs": [
+          0.408863,
+          0.438685
+        ]
+      }
+    ],
+    "queries": [
+      {
+        "scenario": "SECONDLY next, COUNT 128, rank 63",
+        "baselineUs": 0.7,
+        "candidateUs": 0.6,
+        "speedup": 1.164,
+        "candidateRangeUs": [
+          0.6,
+          0.61
+        ]
+      },
+      {
+        "scenario": "SECONDLY next, COUNT 250k, rank 200k",
+        "baselineUs": 0.71,
+        "candidateUs": 0.61,
+        "speedup": 1.158,
+        "candidateRangeUs": [
+          0.61,
+          0.62
+        ]
+      },
+      {
+        "scenario": "DAILY next, COUNT 9k, rank 8.5k, UTC",
+        "baselineUs": 1.36,
+        "candidateUs": 1.02,
+        "speedup": 1.327,
+        "candidateRangeUs": [
+          1.02,
+          1.03
+        ]
+      },
+      {
+        "scenario": "DAILY previous, COUNT 9k, rank 8.5k, Chicago",
+        "baselineUs": 2.06,
+        "candidateUs": 1.7,
+        "speedup": 1.21,
+        "candidateRangeUs": [
+          1.69,
+          1.71
+        ]
+      },
+      {
+        "scenario": "DAILY weekdays next, COUNT 9k, distant, UTC",
+        "baselineUs": 1.32,
+        "candidateUs": 0.99,
+        "speedup": 1.336,
+        "candidateRangeUs": [
+          0.98,
+          1.0
+        ]
+      },
+      {
+        "scenario": "DAILY slots narrow between, COUNT 9k, UTC",
+        "baselineUs": 6.54,
+        "candidateUs": 5.27,
+        "speedup": 1.241,
+        "candidateRangeUs": [
+          5.21,
+          5.34
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F slots next, COUNT 9k, UTC",
+        "baselineUs": 1.41,
+        "candidateUs": 1.11,
+        "speedup": 1.27,
+        "candidateRangeUs": [
+          1.1,
+          1.14
+        ]
+      },
+      {
+        "scenario": "MONTHLY last weekday next, COUNT 9k, UTC",
+        "baselineUs": 19.88,
+        "candidateUs": 4.31,
+        "speedup": 4.613,
+        "candidateRangeUs": [
+          4.26,
+          4.32
+        ]
+      },
+      {
+        "scenario": "MONTHLY last weekday next, COUNT 128, rank 63",
+        "baselineUs": 10.32,
+        "candidateUs": 2.21,
+        "speedup": 4.664,
+        "candidateRangeUs": [
+          2.2,
+          2.22
+        ]
+      },
+      {
+        "scenario": "SECONDLY occursOn, COUNT 100k, first day",
+        "baselineUs": 3.93,
+        "candidateUs": 3.9,
+        "speedup": 1.009,
+        "candidateRangeUs": [
+          3.8,
+          3.94
+        ]
+      },
+      {
+        "scenario": "DAILY RDATE/EXDATE next, COUNT 9k, rank 8.5k",
+        "baselineUs": 1.73,
+        "candidateUs": 1.38,
+        "speedup": 1.257,
+        "candidateRangeUs": [
+          1.36,
+          1.39
+        ]
+      },
+      {
+        "scenario": "YEARLY BYMONTH/BYMONTHDAY next, COUNT 9k, rank 8.5k",
+        "baselineUs": 6.16,
+        "candidateUs": 4.24,
+        "speedup": 1.453,
+        "candidateRangeUs": [
+          4.22,
+          4.27
+        ]
+      },
+      {
+        "scenario": "SECONDLY all, COUNT 3.6k, explicit Temporal output",
+        "baselineUs": 2660.0,
+        "candidateUs": 2310.0,
+        "speedup": 1.149,
+        "candidateRangeUs": [
+          2290.0,
+          2350.0
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, no end, UTC",
+        "baselineUs": 0.89,
+        "candidateUs": 0.85,
+        "speedup": 1.05,
+        "candidateRangeUs": [
+          0.84,
+          0.86
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, 40 EXDATEs, no end, Chicago",
+        "baselineUs": 1.3,
+        "candidateUs": 1.24,
+        "speedup": 1.048,
+        "candidateRangeUs": [
+          1.23,
+          1.25
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F between one month, no end, UTC",
+        "baselineUs": 8.26,
+        "candidateUs": 6.91,
+        "speedup": 1.195,
+        "candidateRangeUs": [
+          6.71,
+          6.99
+        ]
+      },
+      {
+        "scenario": "WEEKLY M/W/F next, UNTIL 2030, UTC",
+        "baselineUs": 0.95,
+        "candidateUs": 0.86,
+        "speedup": 1.108,
+        "candidateRangeUs": [
+          0.86,
+          0.88
+        ]
+      },
+      {
+        "scenario": "DAILY between one month, no end, Chicago",
+        "baselineUs": 27.38,
+        "candidateUs": 24.49,
+        "speedup": 1.118,
+        "candidateRangeUs": [
+          23.83,
+          24.68
+        ]
+      },
+      {
+        "scenario": "MONTHLY last Friday next, no end, Chicago",
+        "baselineUs": 1.32,
+        "candidateUs": 1.22,
+        "speedup": 1.086,
+        "candidateRangeUs": [
+          1.19,
+          1.22
+        ]
+      },
+      {
+        "scenario": "YEARLY previous, no end, Chicago",
+        "baselineUs": 2.17,
+        "candidateUs": 1.95,
+        "speedup": 1.113,
+        "candidateRangeUs": [
+          1.91,
+          2.0
+        ]
+      },
+      {
+        "scenario": "HOURLY every 4 hours next, no end, UTC",
+        "baselineUs": 0.79,
+        "candidateUs": 0.75,
+        "speedup": 1.048,
+        "candidateRangeUs": [
+          0.74,
+          0.76
+        ]
+      }
+    ],
+    "extraChecks": {
+      "rfc": {
+        "seed": 3112926,
+        "rules": 480,
+        "checks": 9600
+      },
+      "period": {
+        "seed": 3112926,
+        "casesPerFrequency": 100,
+        "checks": 62994,
+        "planned": 31936
+      },
+      "window": {
+        "seed": 3112926,
+        "casesPerFrequency": 125,
+        "totalRules": 875,
+        "checks": 31500
+      }
+    },
+    "ruleLifetime": {
+      "created": 3600,
+      "sampledCollected": 360,
+      "heaps": [
+        5143832,
+        5185584,
+        5201720,
+        5205600,
+        5225856,
+        5236168,
+        5240736,
+        5236216,
+        5239488,
+        5241832,
+        5253520,
+        5251152
+      ],
+      "oldSpaceMiB": 64
+    },
+    "distinctRDates": {
+      "node": "v26.7.0",
+      "descendingDistinctRDates": 150000,
+      "allVerified": 150000,
+      "streamedVerified": 150000
+    }
+  },
+  "isolatedRemeasurements": [
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "daily_30_UTC",
+      "order": "forward",
+      "baselineUs": 16.1618,
+      "candidateUs": 15.3033,
+      "speedup": 1.056
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "daily_30_UTC",
+      "order": "reversed",
+      "baselineUs": 15.9712,
+      "candidateUs": 16.5135,
+      "speedup": 0.967
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_mwf_780_America/Chicago",
+      "order": "forward",
+      "baselineUs": 880.309,
+      "candidateUs": 898.3109,
+      "speedup": 0.98
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_mwf_780_America/Chicago",
+      "order": "reversed",
+      "baselineUs": 899.8965,
+      "candidateUs": 924.1441,
+      "speedup": 0.974
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_time_slots_1000_America/Chicago",
+      "order": "forward",
+      "baselineUs": 1164.5404,
+      "candidateUs": 1159.6587,
+      "speedup": 1.004
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_time_slots_1000_America/Chicago",
+      "order": "reversed",
+      "baselineUs": 1178.4504,
+      "candidateUs": 1162.5151,
+      "speedup": 1.014
+    },
+    {
+      "node": "24",
+      "suite": "query",
+      "id": "monthly_last_friday_next_unbounded_chicago",
+      "order": "forward",
+      "baselineUs": 1.42,
+      "candidateUs": 1.4,
+      "speedup": 1.012
+    },
+    {
+      "node": "24",
+      "suite": "query",
+      "id": "monthly_last_friday_next_unbounded_chicago",
+      "order": "reversed",
+      "baselineUs": 1.42,
+      "candidateUs": 1.34,
+      "speedup": 1.054
+    },
+    {
+      "node": "24",
+      "suite": "query",
+      "id": "hourly_interval_next_unbounded_utc",
+      "order": "forward",
+      "baselineUs": 0.62,
+      "candidateUs": 0.61,
+      "speedup": 1.003
+    },
+    {
+      "node": "24",
+      "suite": "query",
+      "id": "hourly_interval_next_unbounded_utc",
+      "order": "reversed",
+      "baselineUs": 0.62,
+      "candidateUs": 0.61,
+      "speedup": 1.028
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_time_slots_1000_UTC",
+      "order": "forward",
+      "baselineUs": 507.9476,
+      "candidateUs": 526.815,
+      "speedup": 0.964
+    },
+    {
+      "node": "24",
+      "suite": "generation",
+      "id": "weekly_time_slots_1000_UTC",
+      "order": "reversed",
+      "baselineUs": 512.4692,
+      "candidateUs": 525.6077,
+      "speedup": 0.975
+    }
+  ]
+}

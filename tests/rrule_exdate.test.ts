@@ -2,6 +2,27 @@ import {Temporal} from '../src/temporal-impl';
 import {RRuleTemporal} from '../src';
 
 describe('RRuleTemporal - exDate exclusions', () => {
+  test('merges a large unsorted RDATE list by instant while preserving the first representation', () => {
+    const start = Temporal.ZonedDateTime.from('2026-01-01T09:00:00[UTC]');
+    const later = start.add({nanoseconds: 1}).withTimeZone('Asia/Tokyo');
+    const earlier = start.subtract({days: 1});
+    const excluded = start.add({days: 2});
+    const rDate = Array<Temporal.ZonedDateTime>(150_000).fill(start.withTimeZone('America/Chicago'));
+    rDate[0] = later;
+    rDate[1] = later.withTimeZone('UTC');
+    rDate[2] = excluded;
+    rDate[rDate.length - 1] = earlier;
+    const rule = new RRuleTemporal({freq: 'DAILY', dtstart: start, count: 1, rDate, exDate: [excluded], cache: false});
+    const expected = [earlier, start, later].map(String);
+
+    const all = rule.all();
+    expect(all.map(String)).toEqual(expected);
+    all.pop();
+    expect(rule.all(() => true).map(String)).toEqual(expected);
+    expect(rule.between(earlier, later, true).map(String)).toEqual(expected);
+    expect(rule.all().map(String)).toEqual(expected);
+  });
+
   test('exDate excludes specific dates from daily recurrence', () => {
     const dtstart = Temporal.ZonedDateTime.from('2025-01-01T10:00:00[UTC]');
     const exDate1 = Temporal.ZonedDateTime.from('2025-01-03T10:00:00[UTC]');
