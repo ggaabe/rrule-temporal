@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.3.1 (2026-12-04)
+
+- Reduced the time and memory needed to query rules with large `BYHOUR`,
+  `BYMINUTE` and `BYSECOND` lists. On Node 24, 32 daily rules with a slot
+  every second retained 0.26 MiB after their first query, down from 28.21 MiB.
+- Sped up Gregorian weekday and month-day filters. On Node 24, generating
+  1,000 yearly last weekdays took 3.33 ms, down from 19.67 ms. Finding the
+  next monthly last weekday late in a 9,000-occurrence rule took 4.61 µs,
+  down from 19.93 µs.
+- Fixed stack overflows when merging large `RDATE` lists and when checking
+  long `BYSETPOS` lists on yearly rules. Regression tests cover 150,000
+  entries in each case.
+- Two uncached weekly `all()` benchmarks generating 780 and 1,000 occurrences
+  took 13–24 µs longer per call on Node 24. Both ran faster on Node 26 with
+  native Temporal. [Benchmark results and methodology](https://github.com/ggaabe/rrule-temporal/blob/v2.3.1/benchmarks/README.md#time-slots-and-gregorian-month-filters-november-29-2026)
+
 ## 2.3.0 (2026-11-18)
 
 - Added an `allDay` option that says a rule has DATE values, so a rule built
