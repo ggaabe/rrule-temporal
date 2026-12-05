@@ -1009,8 +1009,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private readonly canUseEpochMillisecondsPrecisionFlag: boolean;
   private timeSlotsCache?: TimeSlots;
   private gregorianMonthDayPatterns?: number[][];
-  private gregorianMonthlyPatterns?: Array<GregorianPeriodPattern | undefined>;
-  private gregorianYearlyPatterns?: Array<GregorianPeriodPattern | undefined>;
+  private gregorianPeriodPatterns?: Array<GregorianPeriodPattern | undefined>;
   private readonly numericByMonths?: number[];
   private readonly numericByMonthMask: number;
   private exDateEpochNs?: Set<bigint>;
@@ -1020,7 +1019,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private outputConstructorFastPathAvailable?: boolean;
   private zoneResolver?: ZoneOffsetResolver;
   private emitAnchorZdt?: Temporal.ZonedDateTime;
-  private emitAnchorEpochMs = 0;
+  private emitAnchorEpochMs?: number;
   private originalDtstartEpochMsCache?: number;
   private numericQueryPlanCache: NumericQueryPlan | null | undefined;
   private periodQueryPlanCache: PeriodQueryPlan | null | undefined;
@@ -1185,18 +1184,28 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       throw new Error('maxCandidateEvaluations must be a positive safe integer');
     }
     this.includeDtstart = manual.includeDtstart ?? false; // Default to RFC 5545 compliant behavior
-    this.parsedByDayTokens = this.buildParsedByDayTokens(this.opts.byDay);
-    this.simpleByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, false);
-    this.allByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, true);
-    this.simpleByDayMask = weekdayMask(this.simpleByDayIsoDays);
-    this.allByDayMask = weekdayMask(this.allByDayIsoDays);
-    this.hasOrdinalByDay = this.parsedByDayTokens?.some((token) => token.ord !== 0) ?? false;
+    if (this.opts.byDay?.length) {
+      this.parsedByDayTokens = this.buildParsedByDayTokens(this.opts.byDay);
+      this.simpleByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, false);
+      this.allByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, true);
+      this.simpleByDayMask = weekdayMask(this.simpleByDayIsoDays);
+      this.allByDayMask = weekdayMask(this.allByDayIsoDays);
+      this.hasOrdinalByDay = this.parsedByDayTokens?.some((token) => token.ord !== 0) ?? false;
+    } else {
+      this.simpleByDayMask = 0;
+      this.allByDayMask = 0;
+      this.hasOrdinalByDay = false;
+    }
     this.canUseEpochMillisecondsPrecisionFlag =
       this.originalDtstart.microsecond === 0 &&
       this.originalDtstart.nanosecond === 0 &&
       (!this.opts.until || (this.opts.until.microsecond === 0 && this.opts.until.nanosecond === 0));
-    this.numericByMonths = this.opts.byMonth?.filter((value): value is number => typeof value === 'number');
-    this.numericByMonthMask = monthMask(this.numericByMonths);
+    if (this.opts.byMonth?.length) {
+      this.numericByMonths = this.opts.byMonth.filter((value): value is number => typeof value === 'number');
+      this.numericByMonthMask = monthMask(this.numericByMonths);
+    } else {
+      this.numericByMonthMask = 0;
+    }
   }
 
   private buildParsedByDayTokens(byDay?: string[]) {
@@ -4524,7 +4533,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       const day = this.originalDtstart.day;
       if (day > lastDay) return EMPTY_PERIOD_PATTERN;
       const key = lastDay - 28;
-      const patterns = (this.gregorianMonthlyPatterns ??= []);
+      const patterns = (this.gregorianPeriodPatterns ??= []);
       let pattern = patterns[key];
       if (!pattern) {
         const dayOffsets = [day - 1];
@@ -4545,7 +4554,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     // every BYDAY/BYMONTHDAY hit. There are only 4 x 7 such Gregorian months.
     const firstDayOfWeek = this.opts.byDay ? this.gregorianIsoDayOfWeek(year, month, 1) : 1;
     const key = (lastDay - 28) * 7 + firstDayOfWeek - 1;
-    const patterns = (this.gregorianMonthlyPatterns ??= []);
+    const patterns = (this.gregorianPeriodPatterns ??= []);
     let pattern = patterns[key];
     if (!pattern) {
       const days = this.expandedMonthDays(lastDay, firstDayOfWeek);
@@ -4772,7 +4781,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
     // Every other Gregorian YEARLY rule depends solely on (isLeap, jan1Dow): at most 14 patterns.
     const key = (isLeap ? 7 : 0) + jan1Dow - 1;
-    const patterns = (this.gregorianYearlyPatterns ??= []);
+    const patterns = (this.gregorianPeriodPatterns ??= []);
     let pattern = patterns[key];
     if (!pattern) {
       const dayOffsets = this.buildGregorianYearlyDayOffsets(isLeap, jan1Dow, false, false);
@@ -5579,7 +5588,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
   private zdtFromEpochMsPolyfillNamedZone(epochMs: number): Temporal.ZonedDateTime {
     let anchor = this.emitAnchorZdt;
-    let anchorMs = this.emitAnchorEpochMs;
+    let anchorMs = this.emitAnchorEpochMs ?? 0;
     if (!anchor) {
       if (this.originalDtstart.timeZoneId === this.tzid && this.canUseEpochMillisecondsPrecisionFlag) {
         anchor = this.originalDtstart;
