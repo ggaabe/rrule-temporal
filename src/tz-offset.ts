@@ -47,9 +47,24 @@ export class ZoneOffsetResolver {
   private coverStart = 0;
   private coverEnd = 0;
   private covered = false;
+  // O(1) last-regime caches derived purely from (transitions, offsets, coverStart, coverEnd).
+  // Half-open [start, end) intervals; initialized empty (start > end) and invalidated on growth.
+  private cacheEpochStart = 1;
+  private cacheEpochEnd = 0;
+  private cacheEpochOffsetMs = 0;
+  private cacheWallStart = 1;
+  private cacheWallEnd = 0;
+  private cacheWallOffsetMs = 0;
 
   constructor(private readonly tzid: string) {
     this.fixedOffsetMs = parseFixedOffsetMs(tzid);
+  }
+
+  private invalidateCaches(): void {
+    this.cacheEpochStart = 1;
+    this.cacheEpochEnd = 0;
+    this.cacheWallStart = 1;
+    this.cacheWallEnd = 0;
   }
 
   private zonedAt(epochMs: number): Temporal.ZonedDateTime {
@@ -86,13 +101,18 @@ export class ZoneOffsetResolver {
       }
       if (newEnd > this.coverEnd) {
         const tail = this.scan(this.coverEnd, newEnd);
-        this.transitions = this.transitions.concat(tail.transitions);
-        this.offsets = this.offsets.concat(tail.offsets.slice(1));
+        for (let i = 0; i < tail.transitions.length; i++) {
+          this.transitions.push(tail.transitions[i]!);
+        }
+        for (let i = 1; i < tail.offsets.length; i++) {
+          this.offsets.push(tail.offsets[i]!);
+        }
       }
     }
     this.coverStart = newStart;
     this.coverEnd = newEnd;
     this.covered = true;
+    this.invalidateCaches();
   }
 
   /**
@@ -142,9 +162,7 @@ export class ZoneOffsetResolver {
     return {transitions, offsets};
   }
 
-  offsetMsAt(epochMs: number): number {
-    if (this.fixedOffsetMs !== null) return this.fixedOffsetMs;
-    this.ensureCoverage(epochMs, epochMs);
+  private upperBoundTransition(epochMs: number): number {
     const transitions = this.transitions;
     let lo = 0;
     let hi = transitions.length;
@@ -156,23 +174,149 @@ export class ZoneOffsetResolver {
         hi = mid;
       }
     }
-    return this.offsets[lo]!;
+    return lo;
+  }
+
+  private updateEpochCache(idx: number): void {
+    const transitions = this.transitions;
+    const start = idx > 0 ? transitions[idx - 1]! : this.coverStart;
+    const end = idx < transitions.length ? transitions[idx]! : this.coverEnd;
+    if (start < end) {
+      this.cacheEpochStart = start;
+      this.cacheEpochEnd = end;
+      this.cacheEpochOffsetMs = this.offsets[idx]!;
+    }
+  }
+
+  private offsetMsAtCovered(epochMs: number): number {
+    if (epochMs >= this.cacheEpochStart && epochMs < this.cacheEpochEnd) {
+      return this.cacheEpochOffsetMs;
+    }
+    const idx = this.upperBoundTransition(epochMs);
+    this.updateEpochCache(idx);
+    return this.offsets[idx]!;
+  }
+
+  /**
+   * Cache a well-separated regime's safe wall-clock bracket [wallStart, wallEnd).
+   * Inside this interval, every wall time resolves unambiguously (or as the
+   * earlier side of a fall-back fold) to `wallMs - offsets[idx]`, with no gaps.
+   * Short regimes (within 2 * PROBE_DISTANCE_MS of an adjacent transition) are
+   * left uncached so the exact two-probe path handles them.
+   */
+  private updateWallCache(idx: number): void {
+    const transitions = this.transitions;
+    const offsets = this.offsets;
+    const len = transitions.length;
+    const minGap = 2 * PROBE_DISTANCE_MS;
+    const offset = offsets[idx]!;
+
+    let wallStart: number;
+    if (idx === 0) {
+      wallStart = this.coverStart + PROBE_DISTANCE_MS;
+    } else {
+      const prevT = transitions[idx - 1]!;
+      const prevSpan = idx === 1 ? prevT - this.coverStart : prevT - transitions[idx - 2]!;
+      const currSpan = idx === len ? this.coverEnd - prevT : transitions[idx]! - prevT;
+      if (prevSpan <= minGap || currSpan <= minGap) return;
+      const prevOffset = offsets[idx - 1]!;
+      wallStart = Math.max(this.coverStart + PROBE_DISTANCE_MS, prevT + (prevOffset > offset ? prevOffset : offset));
+    }
+
+    let wallEnd: number;
+    if (idx === len) {
+      wallEnd = this.coverEnd - PROBE_DISTANCE_MS;
+    } else {
+      const nextT = transitions[idx]!;
+      const currSpan = idx === 0 ? nextT - this.coverStart : nextT - transitions[idx - 1]!;
+      const nextSpan = idx + 1 === len ? this.coverEnd - nextT : transitions[idx + 1]! - nextT;
+      if (currSpan <= minGap || nextSpan <= minGap) return;
+      wallEnd = Math.min(this.coverEnd - PROBE_DISTANCE_MS, nextT + offset);
+    }
+
+    if (wallStart < wallEnd) {
+      this.cacheWallStart = wallStart;
+      this.cacheWallEnd = wallEnd;
+      this.cacheWallOffsetMs = offset;
+    }
+  }
+
+  offsetMsAt(epochMs: number): number {
+    if (this.fixedOffsetMs !== null) return this.fixedOffsetMs;
+    if (epochMs >= this.cacheEpochStart && epochMs < this.cacheEpochEnd) {
+      return this.cacheEpochOffsetMs;
+    }
+    this.ensureCoverage(epochMs, epochMs);
+    const idx = this.upperBoundTransition(epochMs);
+    this.updateEpochCache(idx);
+    return this.offsets[idx]!;
   }
 
   /** The first transition instant in (fromEpochMs, toEpochMs], if any. */
   nextTransitionAfter(fromEpochMs: number, toEpochMs: number): number | undefined {
     if (this.fixedOffsetMs !== null) return undefined;
-    this.ensureCoverage(fromEpochMs, toEpochMs);
-    const transitions = this.transitions;
-    let lo = 0;
-    let hi = transitions.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (transitions[mid]! <= fromEpochMs) lo = mid + 1;
-      else hi = mid;
+    if (fromEpochMs >= this.cacheEpochStart && toEpochMs < this.cacheEpochEnd) {
+      return undefined;
     }
-    const transition = transitions[lo];
+    this.ensureCoverage(fromEpochMs, toEpochMs);
+    const idx = this.upperBoundTransition(fromEpochMs);
+    this.updateEpochCache(idx);
+    const transition = this.transitions[idx];
     return transition !== undefined && transition <= toEpochMs ? transition : undefined;
+  }
+
+  /**
+   * Zero-allocation wall-clock resolution. Returns the resolved epoch
+   * milliseconds using RFC 5545 ('compatible') disambiguation, or `NaN` when
+   * `wallMs` falls inside a DST gap.
+   */
+  resolveWallEpochMs(wallMs: number): number {
+    if (this.fixedOffsetMs !== null) {
+      return wallMs - this.fixedOffsetMs;
+    }
+    if (wallMs >= this.cacheWallStart && wallMs < this.cacheWallEnd) {
+      return wallMs - this.cacheWallOffsetMs;
+    }
+    return this.resolveWallEpochMsSlow(wallMs);
+  }
+
+  private resolveWallEpochMsSlow(wallMs: number): number {
+    this.ensureCoverage(wallMs - PROBE_DISTANCE_MS, wallMs + PROBE_DISTANCE_MS);
+
+    const offsetBefore = this.offsetMsAtCovered(wallMs - PROBE_DISTANCE_MS);
+    const epochWithBefore = wallMs - offsetBefore;
+    const idxBefore = this.upperBoundTransition(epochWithBefore);
+    if (this.offsets[idxBefore]! === offsetBefore) {
+      this.updateWallCache(idxBefore);
+      return epochWithBefore;
+    }
+
+    const offsetAfter = this.offsetMsAtCovered(wallMs + PROBE_DISTANCE_MS);
+    const epochWithAfter = wallMs - offsetAfter;
+    const idxAfter = this.upperBoundTransition(epochWithAfter);
+    if (this.offsets[idxAfter]! === offsetAfter) {
+      this.updateWallCache(idxAfter);
+      return epochWithAfter;
+    }
+
+    return Number.NaN;
+  }
+
+  /**
+   * If every wall-clock time in [fromWallMs, toWallMs] resolves cleanly with
+   * a single constant UTC offset (no DST gap and no offset change), returns
+   * that offset in milliseconds; otherwise returns `NaN`.
+   */
+  wallSpanConstantOffsetMs(fromWallMs: number, toWallMs: number): number {
+    if (this.fixedOffsetMs !== null) return this.fixedOffsetMs;
+    if (fromWallMs >= this.cacheWallStart && toWallMs < this.cacheWallEnd) {
+      return this.cacheWallOffsetMs;
+    }
+    const probe = this.resolveWallEpochMsSlow(fromWallMs);
+    if (!Number.isNaN(probe) && fromWallMs >= this.cacheWallStart && toWallMs < this.cacheWallEnd) {
+      return this.cacheWallOffsetMs;
+    }
+    return Number.NaN;
   }
 
   /**
@@ -184,18 +328,25 @@ export class ZoneOffsetResolver {
     if (this.fixedOffsetMs !== null) {
       return {epochMs: wallMs - this.fixedOffsetMs, pushed: false};
     }
+    if (wallMs >= this.cacheWallStart && wallMs < this.cacheWallEnd) {
+      return {epochMs: wallMs - this.cacheWallOffsetMs, pushed: false};
+    }
     this.ensureCoverage(wallMs - PROBE_DISTANCE_MS, wallMs + PROBE_DISTANCE_MS);
 
-    const offsetBefore = this.offsetMsAt(wallMs - PROBE_DISTANCE_MS);
+    const offsetBefore = this.offsetMsAtCovered(wallMs - PROBE_DISTANCE_MS);
     const epochWithBefore = wallMs - offsetBefore;
-    if (this.offsetMsAt(epochWithBefore) === offsetBefore) {
+    const idxBefore = this.upperBoundTransition(epochWithBefore);
+    if (this.offsets[idxBefore]! === offsetBefore) {
+      this.updateWallCache(idxBefore);
       // Unambiguous, or the earlier of two interpretations (fold).
       return {epochMs: epochWithBefore, pushed: false};
     }
 
-    const offsetAfter = this.offsetMsAt(wallMs + PROBE_DISTANCE_MS);
+    const offsetAfter = this.offsetMsAtCovered(wallMs + PROBE_DISTANCE_MS);
     const epochWithAfter = wallMs - offsetAfter;
-    if (this.offsetMsAt(epochWithAfter) === offsetAfter) {
+    const idxAfter = this.upperBoundTransition(epochWithAfter);
+    if (this.offsets[idxAfter]! === offsetAfter) {
+      this.updateWallCache(idxAfter);
       return {epochMs: epochWithAfter, pushed: false};
     }
 
@@ -215,6 +366,9 @@ export class ZoneOffsetResolver {
     toEpochMs: number,
   ): boolean {
     if (this.fixedOffsetMs !== null) return false;
+    if (fromEpochMs > this.cacheEpochStart && toEpochMs < this.cacheEpochEnd) {
+      return false;
+    }
     this.ensureCoverage(fromEpochMs, toEpochMs);
     const transitions = this.transitions;
     let first = 0;
