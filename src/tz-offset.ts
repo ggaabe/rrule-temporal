@@ -55,6 +55,12 @@ export class ZoneOffsetResolver {
   private cacheWallStart = 1;
   private cacheWallEnd = 0;
   private cacheWallOffsetMs = 0;
+  // A fresh schedule can alternate between a historical DTSTART and today's
+  // poll. Keep one proven wall interval from the last disjoint window. Its
+  // numeric bounds and offset are valid independently of the transition table.
+  private previousWallStart = 1;
+  private previousWallEnd = 0;
+  private previousWallOffsetMs = 0;
 
   constructor(private readonly tzid: string) {
     this.fixedOffsetMs = parseFixedOffsetMs(tzid);
@@ -94,6 +100,11 @@ export class ZoneOffsetResolver {
 
     if (newWindow) {
       const table = this.scan(newStart, newEnd);
+      if (this.cacheWallStart < this.cacheWallEnd) {
+        this.previousWallStart = this.cacheWallStart;
+        this.previousWallEnd = this.cacheWallEnd;
+        this.previousWallOffsetMs = this.cacheWallOffsetMs;
+      }
       this.transitions = table.transitions;
       this.offsets = table.offsets;
     } else {
@@ -281,10 +292,13 @@ export class ZoneOffsetResolver {
     if (wallMs >= this.cacheWallStart && wallMs < this.cacheWallEnd) {
       return wallMs - this.cacheWallOffsetMs;
     }
-    return this.resolveWallEpochMsSlow(wallMs);
+    if (wallMs >= this.previousWallStart && wallMs < this.previousWallEnd) {
+      return wallMs - this.previousWallOffsetMs;
+    }
+    return this.resolveWallUsingTable(wallMs);
   }
 
-  private resolveWallEpochMsSlow(wallMs: number): number {
+  private resolveWallUsingTable(wallMs: number): number {
     this.ensureCoverage(wallMs - PROBE_DISTANCE_MS, wallMs + PROBE_DISTANCE_MS);
 
     const offsetBefore = this.offsetMsAtCovered(wallMs - PROBE_DISTANCE_MS);
@@ -316,7 +330,12 @@ export class ZoneOffsetResolver {
     if (fromWallMs >= this.cacheWallStart && toWallMs < this.cacheWallEnd) {
       return this.cacheWallOffsetMs;
     }
-    const probe = this.resolveWallEpochMsSlow(fromWallMs);
+    if (fromWallMs >= this.previousWallStart && toWallMs < this.previousWallEnd) {
+      return this.previousWallOffsetMs;
+    }
+    // Resolve against the table so a span starting inside the saved interval
+    // and ending outside it can establish a new bracket for the whole span.
+    const probe = this.resolveWallUsingTable(fromWallMs);
     if (!Number.isNaN(probe) && fromWallMs >= this.cacheWallStart && toWallMs < this.cacheWallEnd) {
       return this.cacheWallOffsetMs;
     }
@@ -334,6 +353,9 @@ export class ZoneOffsetResolver {
     }
     if (wallMs >= this.cacheWallStart && wallMs < this.cacheWallEnd) {
       return {epochMs: wallMs - this.cacheWallOffsetMs, pushed: false};
+    }
+    if (wallMs >= this.previousWallStart && wallMs < this.previousWallEnd) {
+      return {epochMs: wallMs - this.previousWallOffsetMs, pushed: false};
     }
     this.ensureCoverage(wallMs - PROBE_DISTANCE_MS, wallMs + PROBE_DISTANCE_MS);
 

@@ -5,6 +5,32 @@ import {ZoneOffsetResolver} from '../src/tz-offset';
 const epoch = (text: string) => Temporal.Instant.from(text).epochMilliseconds;
 
 describe('time zone transition table regressions', () => {
+  it('reuses disjoint DTSTART and polling windows without crossing a gap or fold', () => {
+    const resolver = new ZoneOffsetResolver('America/Chicago');
+    const hour = 3_600_000;
+    const anchor = Date.UTC(1970, 0, 1);
+    const poll = Date.UTC(2026, 8, 7, 9);
+    expect(resolver.resolveWallEpochMs(anchor)).toBe(anchor + 6 * hour);
+    expect(resolver.wallSpanConstantOffsetMs(poll, poll + hour)).toBe(-5 * hour);
+    const scans = vi.spyOn(Temporal.ZonedDateTime.prototype, 'getTimeZoneTransition');
+    try {
+      for (let i = 0; i < 10; i++) {
+        expect(resolver.resolveWallEpochMs(anchor + i)).toBe(anchor + i + 6 * hour);
+        expect(resolver.wallSpanConstantOffsetMs(anchor, anchor + hour)).toBe(-6 * hour);
+        expect(resolver.epochMsForWall(poll + i)).toEqual({epochMs: poll + i + 5 * hour, pushed: false});
+      }
+      expect(scans).not.toHaveBeenCalled();
+    } finally {
+      scans.mockRestore();
+    }
+    const gap = Date.UTC(1970, 3, 26, 2, 30);
+    expect(resolver.wallSpanConstantOffsetMs(anchor, gap)).toBeNaN();
+    expect(resolver.resolveWallEpochMs(gap)).toBeNaN();
+    expect(resolver.epochMsForWall(gap)).toEqual({epochMs: gap + 6 * hour, pushed: true});
+    const fold = Date.UTC(2026, 10, 1, 1, 30);
+    expect(resolver.resolveWallEpochMs(fold)).toBe(fold + 5 * hour);
+  });
+
   it('places transitions on the exact second after a request with nonzero milliseconds', () => {
     const resolver = new ZoneOffsetResolver('America/Chicago');
     resolver.offsetMsAt(epoch('2024-03-01T12:34:56.123Z'));
