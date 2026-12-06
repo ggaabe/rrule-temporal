@@ -10,6 +10,8 @@ It benchmarks the same RFC 5545 strings across all three libraries and reports
 median ops/sec, mean ops/sec, median microseconds per operation, and relative
 speed versus `rrule-temporal`.
 
+The Node 26 head-to-head with RRule.js verifies every returned instant before timing uncached expansion. [Results and reproduction command](../README.md#benchmarks)
+
 Included scenarios:
 
 - `30 daily occurrences`

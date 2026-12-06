@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 
 import RRulePkg from 'rrule';
@@ -59,33 +60,22 @@ function summarize(values) {
   };
 }
 
+function sampleOps(fn, durationMs) {
+  let iterations = 0;
+  const start = performance.now();
+  let elapsedMs;
+  do {
+    fn();
+    iterations++;
+    elapsedMs = performance.now() - start;
+  } while (elapsedMs < durationMs);
+  return iterations * 1000 / elapsedMs;
+}
+
 function measure(fn, config) {
-  const warmupEnd = performance.now() + config.warmupMs;
-  while (performance.now() < warmupEnd) fn();
-
-  const opsPerSec = [];
-  const nsPerOp = [];
-
-  for (let sample = 0; sample < config.samples; sample++) {
-    let iterations = 0;
-    const start = performance.now();
-    let now = start;
-
-    do {
-      fn();
-      iterations += 1;
-      now = performance.now();
-    } while (now - start < config.sampleMs);
-
-    const elapsedMs = now - start;
-    opsPerSec.push(iterations / (elapsedMs / 1000));
-    nsPerOp.push((elapsedMs * 1e6) / iterations);
-  }
-
-  return {
-    opsPerSec: summarize(opsPerSec),
-    nsPerOp: summarize(nsPerOp),
-  };
+  sampleOps(fn, config.warmupMs);
+  const ops = Array.from({ length: config.samples }, () => sampleOps(fn, config.sampleMs));
+  return { opsPerSec: summarize(ops), nsPerOp: summarize(ops.map(value => 1e9 / value)) };
 }
 
 function buildBenchmarks(ics, expectedCount) {
@@ -191,8 +181,52 @@ function printSummary(results) {
   }
 }
 
+function compareRRuleJs(config) {
+  // RRule.js interprets named-zone results relative to the process time zone.
+  process.env.TZ = 'UTC';
+  const weeklyMeeting = {
+    label: '8 weekly occurrences',
+    expectedCount: 8,
+    buildIcs: zone => `DTSTART;TZID=${zone}:20250203T090000\nRRULE:FREQ=WEEKLY;COUNT=8`,
+  };
+  const yearlyLastWeekday = {
+    label: '100 annual last weekdays',
+    expectedCount: 100,
+    buildIcs: zone => `DTSTART;TZID=${zone}:20250203T090000\nRRULE:FREQ=YEARLY;COUNT=100;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1`,
+  };
+  console.log(`Node ${process.version}, ${config.samples} × ${config.sampleMs} ms, warmup ${config.warmupMs} ms, TZ=UTC`);
+  console.log('| Uncached all() | Time zone | rrule-temporal ops/s | RRule.js ops/s | Speedup |');
+  console.log('| --- | --- | ---: | ---: | ---: |');
+  for (const scenario of [weeklyMeeting, ...SCENARIOS, yearlyLastWeekday]) {
+    for (const { id: zone } of TIMEZONES) {
+      const ics = scenario.buildIcs(zone);
+      const temporal = new RRuleTemporal({ rruleString: ics, cache: false });
+      const rrule = rrulestr(ics, { cache: false });
+      const reference = rrule.all().map(date => date.getTime());
+      assert.equal(reference.length, scenario.expectedCount);
+      assert.deepEqual(temporal.all().map(date => date.epochMilliseconds), reference, `${scenario.label} ${zone}`);
+
+      const calls = [
+        () => assertCount('rrule-temporal', temporal.all().length, reference.length),
+        () => assertCount('RRule.js', rrule.all().length, reference.length),
+      ];
+      const samples = [[], []];
+      for (const call of calls) sampleOps(call, config.warmupMs);
+      for (let i = 0; i < config.samples; i++) {
+        for (const index of [i % 2, 1 - i % 2]) {
+          samples[index].push(sampleOps(calls[index], config.sampleMs));
+        }
+      }
+      const [ours, theirs] = samples.map(values => summarize(values).median);
+      console.log(`| ${scenario.label} | ${zone} | ${formatOps(ours)} | ${formatOps(theirs)} | ${(ours / theirs).toFixed(2)}× |`);
+    }
+  }
+}
+
 function main() {
-  const config = parseArgs(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const config = parseArgs(args.filter(arg => arg !== '--rrulejs'));
+  if (args.includes('--rrulejs')) return compareRRuleJs(config);
   const suites = [];
 
   for (const scenario of SCENARIOS) {
