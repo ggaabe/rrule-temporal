@@ -11,10 +11,13 @@ describe('memory safety: constrained-heap peak usage and GC reclamation', () => 
     const report = JSON.parse(output) as {
       retainedRefs: number;
       steadyDeltaKB: number;
+      liveRulesKiB: number;
     };
 
     expect(report.retainedRefs).toBe(0);
     // Steady-state delta across 1,000 churned rules (spanning >256 step deltas) must stay flat.
     expect(report.steadyDeltaKB).toBeLessThan(2_048);
+    // Holding 120 rules with a single annual selection previously retained over 6 MiB.
+    expect(report.liveRulesKiB).toBeLessThan(2_048);
   });
 });

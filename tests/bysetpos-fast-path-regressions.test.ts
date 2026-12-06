@@ -4,6 +4,23 @@ import {Temporal} from '../src/temporal-impl';
 const dates = (values: Array<{toString(): string}>) => values.map(String);
 
 describe('BYSETPOS on numeric fast paths', () => {
+  it('reaches back past a skipped final weekday when ranking yearly slots', () => {
+    const text = 'DTSTART;TZID=Pacific/Apia:20110101T000000\nRRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1,-2;BYHOUR=0,9';
+    // Friday December 30 was skipped in Apia. The second-last slot belongs to Thursday.
+    const end = Temporal.ZonedDateTime.from('2011-12-31T23:59[Pacific/Apia]');
+    const expected = Temporal.ZonedDateTime.from('2011-12-29T00:00[Pacific/Apia]');
+    const january = Temporal.ZonedDateTime.from('2011-01-03T00:00[Pacific/Apia]');
+    for (const suffix of ['', ';COUNT=4']) {
+      const rule = new RRuleTemporal({rruleString: text + suffix, cache: false});
+      expect(String(rule.next(january))).toBe(String(expected));
+      expect(String(rule.previous(end))).toBe(String(expected));
+      expect(rule.between(january, end, true).map(String)).toEqual([String(january), String(expected)]);
+    }
+    const counted = new RRuleTemporal({rruleString: text + ';COUNT=2'});
+    expect(counted.all().map(String)).toEqual([String(january), String(expected)]);
+    expect(counted.all(() => true).map(String)).toEqual([String(january), String(expected)]);
+  });
+
   it.each(['UTC', 'America/Chicago'])(
     'emits a candidate selected by two positions once and counts it once (%s)',
     (zone) => {

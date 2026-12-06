@@ -78,8 +78,12 @@ export class ZoneOffsetResolver {
     // Extensions scan only the newly covered span, so the margin alone
     // amortizes them. Grow only toward the request: growing both ends on every
     // miss doubled the table away from the queries.
-    let newStart = !this.covered || fromMs < this.coverStart ? fromMs - COVERAGE_MARGIN_MS : this.coverStart;
-    let newEnd = !this.covered || toMs > this.coverEnd ? toMs + COVERAGE_MARGIN_MS : this.coverEnd;
+    // For distant, disjoint requests start a new window around the requested span.
+    // Sparse recurrences never visit the intervening transitions.
+    const newWindow =
+      !this.covered || fromMs > this.coverEnd + COVERAGE_MARGIN_MS || toMs < this.coverStart - COVERAGE_MARGIN_MS;
+    let newStart = newWindow || fromMs < this.coverStart ? fromMs - COVERAGE_MARGIN_MS : this.coverStart;
+    let newEnd = newWindow || toMs > this.coverEnd ? toMs + COVERAGE_MARGIN_MS : this.coverEnd;
     // Margins and growth must not push an in-range request out of range.
     newStart = Math.max(newStart, Math.min(fromMs, -MAX_EPOCH_MS));
     newEnd = Math.min(newEnd, Math.max(toMs, MAX_EPOCH_MS));
@@ -88,7 +92,7 @@ export class ZoneOffsetResolver {
     newStart = Math.floor(newStart / MS_PER_SECOND) * MS_PER_SECOND;
     newEnd = Math.ceil(newEnd / MS_PER_SECOND) * MS_PER_SECOND;
 
-    if (!this.covered) {
+    if (newWindow) {
       const table = this.scan(newStart, newEnd);
       this.transitions = table.transitions;
       this.offsets = table.offsets;

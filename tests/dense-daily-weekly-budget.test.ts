@@ -264,6 +264,38 @@ describe('candidate budget on dense DAILY and WEEKLY rules', () => {
 });
 
 describe('fast paths at any candidate budget', () => {
+  test.each(['2025-03-08T02:30', '2025-11-01T01:30'])('charges both rank passes on transition days after %s', (start) => {
+    const options = {
+      freq: 'DAILY' as const,
+      count: 4,
+      byHour: [0, 1, 2, 3],
+      bySetPos: [1, -1],
+      dtstart: Temporal.ZonedDateTime.from(start + '[America/Chicago]'),
+      maxCandidateEvaluations: 6,
+    };
+    const visited: number[] = [];
+    expect(() => new RRuleTemporal(options).all()).toThrow('Maximum candidate evaluations (6) exceeded');
+    expect(() =>
+      new RRuleTemporal(options).all((_, index) => {
+        visited.push(index);
+        return true;
+      }),
+    ).toThrow('Maximum candidate evaluations (6) exceeded');
+    expect(visited).toEqual([0]);
+  });
+
+  test.each(['DAILY', 'YEARLY'] as const)('%s charges the checked candidate budget across a DST gap', (freq) => {
+    const start = freq === 'DAILY' ? '2025-03-08T02:30' : '2024-03-09T02:30';
+    const dtstart = Temporal.ZonedDateTime.from(start + '[America/Chicago]');
+    const options = {freq, dtstart, byHour: [1, 2, 3], count: 3};
+    for (const iterator of [undefined, () => true]) {
+      expect(() => new RRuleTemporal({...options, maxCandidateEvaluations: 3}).all(iterator)).toThrow(
+        'Maximum candidate evaluations (3) exceeded',
+      );
+      expect(new RRuleTemporal({...options, maxCandidateEvaluations: 5}).all(iterator)).toHaveLength(3);
+    }
+  });
+
   const generalEngine = <T>(run: () => T): T => {
     const prototype = RRuleTemporal.prototype as unknown as {allUtcFastPath(): null; allTzEpochFastPath(): null};
     const spies = [

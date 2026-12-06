@@ -1,7 +1,27 @@
 import {Temporal} from '../src/temporal-impl';
+import {RRuleTemporal} from '../src';
 import {formatISO, parse} from './helpers';
 
 describe('all() iterator', function () {
+  it.each([
+    ['MONTHLY', '+275759-11-01T09:00[UTC]', 1, 3],
+    ['YEARLY', '2025-01-01T09:00[UTC]', 273735, 2],
+  ] as const)('delivers each %s occurrence once across the upper Temporal boundary', (freq, start, interval, count) => {
+    const rule = new RRuleTemporal({freq, dtstart: Temporal.ZonedDateTime.from(start), interval, count, cache: false});
+    const expected = rule.all().map(String);
+    expect(expected).toHaveLength(count);
+    for (const accept of [count, count - 1]) {
+      const indices: number[] = [];
+      const dates = rule.all((date, index) => {
+        expect(String(date)).toBe(expected[index]);
+        indices.push(index);
+        return index < accept;
+      });
+      expect(indices).toEqual(expected.map((_, index) => index));
+      expect(dates.map(String)).toEqual(expected.slice(0, accept));
+    }
+  });
+
   it('should enforce exdate for next()', () => {
     const rule = parse(
       [

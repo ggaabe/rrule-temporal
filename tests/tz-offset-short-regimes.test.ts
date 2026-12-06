@@ -1,4 +1,6 @@
 import {ZoneOffsetResolver} from '../src/tz-offset';
+import {Temporal} from '../src/temporal-impl';
+import {RRuleTemporal} from '../src';
 
 // Midpoints of known short offset regimes. Compare against this runtime's
 // Intl data, since historical corrections and future timezone rules change.
@@ -43,5 +45,30 @@ it.each(cases)('finds the short offset regime in %s at %s', (zone, instant) => {
     const resolver = new ZoneOffsetResolver(zone);
     resolver.offsetMsAt(midpoint - (30 + shift) * 86_400_000);
     expect(resolver.offsetMsAt(midpoint), `cache starts ${30 + shift} days earlier`).toBe(expected);
+  }
+});
+
+it('resolves distant yearly endpoints without indexing the intervening centuries', () => {
+  const dtstart = Temporal.ZonedDateTime.from('2025-01-15T09:00[America/Winnipeg]');
+  const end = dtstart.with({year: 9999});
+  const transitions = vi.spyOn(Temporal.ZonedDateTime.prototype, 'getTimeZoneTransition');
+  try {
+    const until = new RRuleTemporal({freq: 'YEARLY', dtstart, until: end.withTimeZone('UTC')});
+    const first = vi.fn(() => false);
+    expect(until.all(first)).toEqual([]);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(transitions.mock.calls.length).toBeLessThan(40);
+
+    transitions.mockClear();
+    const sparse = new RRuleTemporal({freq: 'YEARLY', dtstart, interval: 9999 - 2025, count: 2});
+    expect(sparse.all().map(String)).toEqual([dtstart, end].map(String));
+    expect(transitions.mock.calls.length).toBeLessThan(40);
+    // Revisit the old window with a date on the other side of DST.
+    const resolver = new ZoneOffsetResolver(dtstart.timeZoneId);
+    for (const date of [dtstart, end, dtstart.with({month: 7})]) {
+      expect(resolver.offsetMsAt(date.epochMilliseconds)).toBe(date.offsetNanoseconds / 1_000_000);
+    }
+  } finally {
+    transitions.mockRestore();
   }
 });

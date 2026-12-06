@@ -97,9 +97,26 @@ const heapAfterBatch3 = process.memoryUsage().heapUsed;
 const retainedRefs = refs.filter((ref) => ref.deref() !== undefined).length;
 const steadyDeltaBytes = heapAfterBatch3 - heapAfterBatch2;
 
+function lastWeekdayRule() {
+  const rule = new RRuleTemporal({
+    rruleString: 'DTSTART;TZID=America/Chicago:20250115T090000\nRRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=35',
+    cache: false,
+  });
+  if (rule.all().length !== 35) throw new Error('Unexpected last-weekday count');
+  return rule;
+}
+for (let i = 0; i < 12; i++) lastWeekdayRule();
+await settle();
+const beforeLiveRules = process.memoryUsage().heapUsed;
+const liveRules = Array.from({length: 120}, lastWeekdayRule);
+await settle();
+const liveRulesKiB = Math.round((process.memoryUsage().heapUsed - beforeLiveRules) / 1024);
+if (liveRules.some(rule => !(rule instanceof RRuleTemporal))) throw new Error('Expected live rule instances');
+
 process.stdout.write(
   JSON.stringify({
     retainedRefs,
+    liveRulesKiB,
     heapAfterBatch1KB: Math.round(heapAfterBatch1 / 1024),
     heapAfterBatch2KB: Math.round(heapAfterBatch2 / 1024),
     heapAfterBatch3KB: Math.round(heapAfterBatch3 / 1024),
