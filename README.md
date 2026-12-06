@@ -321,46 +321,52 @@ Notes
 
 ## Benchmarks
 
-Full recurrence generation with uncached `all()` calls, in median ops/s
-(higher is better). Measured September 23, 2026 with v2.2.7 on an Apple M2 Max
-with Node 25.2.1, using the polyfill backend and `rrule` 2.8.1. Each result is
-the median of five 200 ms samples after a 200 ms warmup. The production bundle
-is minified, which disables `temporal-polyfill`'s development-only
-per-instance debug strings. The three-library comparison, query benchmarks,
-release-to-release comparisons, and cached-mode summary live in
-[`benchmarks/README.md`](benchmarks/README.md).
+### Uncached recurrence generation against RRule.js
 
-| Scenario | TZ | rrule-temporal median ops/s | rrule median ops/s | vs rrule |
+Measured December 6, 2026 on an Apple M2 Max with Node 26.14.0, native Temporal, and RRule.js (`rrule@2.8.1`).
+Each operation expands one pre-parsed rule with `all()` and returns every occurrence. Both libraries have result caching disabled.
+The benchmark checks that every occurrence has the same epoch millisecond in both libraries before timing and uses UTC as the process time zone.
+The measured production build is [commit 5b35599](https://github.com/ggaabe/rrule-temporal/commit/5b35599ee94758cdfccbb45d9edd09027a91ec7c).
+
+Throughput is the median of seven 250 ms samples per library after a 250 ms warmup. The harness alternates which library runs first.
+Higher ops/s means more complete expansions per second. Speedup uses the unrounded medians.
+
+| Rule | Time zone | rrule-temporal ops/s | RRule.js ops/s | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| 30 daily occurrences | UTC | 80,644 | 15,625 | 5.16x |
-| 30 daily occurrences | America/Chicago | 34,793 | 288 | 120.81x |
-| Daily weekdays across many cycles | UTC | 4,015 | 747 | 5.37x |
-| Daily weekdays across many cycles | America/Chicago | 2,021 | 19.4 | 104.18x |
-| Daily time-slot expansion | UTC | 2,365 | 1,045 | 2.26x |
-| Daily time-slot expansion | America/Chicago | 1,076 | 11.5 | 93.57x |
-| 720 hourly occurrences | UTC | 2,744 | 705 | 3.89x |
-| 720 hourly occurrences | America/Chicago | 1,382 | 13.4 | 103.13x |
-| 1,440 minutely occurrences | UTC | 1,740 | 337 | 5.16x |
-| 1,440 minutely occurrences | America/Chicago | 771 | 7.1 | 108.59x |
-| 3,600 secondly occurrences | UTC | 532 | 129 | 4.12x |
-| 3,600 secondly occurrences | America/Chicago | 296 | 2.9 | 102.07x |
-| Weekly MO/WE/FR across many cycles | UTC | 2,842 | 1,116 | 2.55x |
-| Weekly MO/WE/FR across many cycles | America/Chicago | 1,235 | 14.5 | 85.17x |
-| Weekly day and time-slot expansion | UTC | 1,784 | 1,174 | 1.52x |
-| Weekly day and time-slot expansion | America/Chicago | 987 | 11.2 | 88.12x |
-| Monthly last weekday across 20 years | UTC | 2,252 | 1,027 | 2.19x |
-| Monthly last weekday across 20 years | America/Chicago | 1,681 | 44.2 | 38.03x |
-| Monthly first and last weekday across 20 years | UTC | 1,757 | 1,042 | 1.69x |
-| Monthly first and last weekday across 20 years | America/Chicago | 1,068 | 23.1 | 46.23x |
+| 8 weekly occurrences | UTC | 266,229 | 62,754 | 4.24× |
+| 8 weekly occurrences | America/Chicago | 186,098 | 1,459 | 127.59× |
+| 30 daily occurrences | UTC | 88,546 | 20,429 | 4.33× |
+| 30 daily occurrences | America/Chicago | 53,827 | 381 | 141.35× |
+| 520 weekdays | UTC | 5,088 | 846 | 6.02× |
+| 520 weekdays | America/Chicago | 3,097 | 22.2 | 139.39× |
+| 1,000 daily time-slot occurrences | UTC | 2,694 | 1,679 | 1.60× |
+| 1,000 daily time-slot occurrences | America/Chicago | 1,393 | 12.8 | 108.98× |
+| 720 hourly occurrences | UTC | 3,850 | 807 | 4.77× |
+| 720 hourly occurrences | America/Chicago | 2,262 | 16.3 | 138.92× |
+| 1,440 minutely occurrences | UTC | 1,915 | 397 | 4.83× |
+| 1,440 minutely occurrences | America/Chicago | 1,132 | 8.2 | 138.07× |
+| 3,600 secondly occurrences | UTC | 777 | 158 | 4.93× |
+| 3,600 secondly occurrences | America/Chicago | 458 | 3.3 | 137.86× |
+| 780 Mon/Wed/Fri occurrences | UTC | 3,463 | 1,470 | 2.36× |
+| 780 Mon/Wed/Fri occurrences | America/Chicago | 1,826 | 16.7 | 109.23× |
+| 1,000 weekly time-slot occurrences | UTC | 2,702 | 1,926 | 1.40× |
+| 1,000 weekly time-slot occurrences | America/Chicago | 1,407 | 13.4 | 105.14× |
+| 240 monthly last weekdays | UTC | 9,811 | 1,094 | 8.97× |
+| 240 monthly last weekdays | America/Chicago | 5,632 | 46.9 | 119.95× |
+| 480 monthly first and last weekdays | UTC | 5,251 | 1,446 | 3.63× |
+| 480 monthly first and last weekdays | America/Chicago | 3,026 | 25.6 | 118.25× |
+| 100 annual last weekdays | UTC | 17,041 | 1,517 | 11.23× |
+| 100 annual last weekdays | America/Chicago | 10,282 | 112 | 92.14× |
 
-Time-zone-aware rules iterate through an epoch-integer engine with a cached
-per-zone offset table, so named-zone scenarios ran 38-121x faster than `rrule`
-in this pass. Minifying the production bundle removes polyfill debug
-instrumentation from occurrence materialization, making UTC generation
-1.52-5.37x faster than `rrule` across every scenario. Earlier native-Temporal
-measurements are retained in the detailed benchmark README but were not rerun
-in this Node 25/polyfill pass. Repeated `all()` calls on the same rule instance
-are served from an internal cache (opt out per rule with `cache: false`).
+To reproduce on Node 26.14.0, run these commands from the repository root.
+
+```bash
+npm ci
+npm ci --prefix benchmarks
+npm --prefix benchmarks run benchmark:rrulejs -- --samples=7 --warmup-ms=250 --sample-ms=250
+```
+
+Pull requests also compare startup, retained heap, scheduler polling, and calendar queries against the base commit on Node 24 and 26. [PR performance checks and reproduction instructions](benchmarks/README.md#checking-a-pr-against-its-base)
 
 ## Further examples
 

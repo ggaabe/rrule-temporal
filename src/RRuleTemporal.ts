@@ -28,6 +28,8 @@ const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const MS_PER_WEEK = 7 * MS_PER_DAY;
 const GREGORIAN_MONTH_LENGTHS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+const GREGORIAN_CUMULATIVE_DAYS_COMMON = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365] as const;
+const GREGORIAN_CUMULATIVE_DAYS_LEAP = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366] as const;
 const GREGORIAN_WEEKDAY_OFFSETS = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4] as const;
 const NS_PER_MILLISECOND = BigInt(1_000_000);
 const NS_PER_SECOND = BigInt(1_000_000_000);
@@ -36,6 +38,56 @@ const NS_PER_HOUR = BigInt(60) * NS_PER_MINUTE;
 const NS_PER_DAY = BigInt(24) * NS_PER_HOUR;
 const NS_PER_WEEK = BigInt(7) * NS_PER_DAY;
 const TEMPORAL_MAX_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
+
+// Bounded cache of exact-time Temporal.Duration instances keyed by millisecond delta.
+// Passing a pre-constructed Temporal.Duration to ZonedDateTime.prototype.add()
+// skips duration-object parsing and time-zone ID re-parsing in temporal-polyfill.
+const STEP_DURATION_CACHE_LIMIT = 256;
+const MAX_CACHED_STEP_MS = 366 * MS_PER_DAY;
+const stepDurationCache = new Map<number, Temporal.Duration>();
+let lastStepDeltaMs = Number.NaN;
+let lastStepDuration: Temporal.Duration | undefined;
+
+function getCachedStepDuration(deltaMs: number): Temporal.Duration {
+  if (deltaMs === lastStepDeltaMs && lastStepDuration !== undefined) {
+    return lastStepDuration;
+  }
+  let duration = stepDurationCache.get(deltaMs);
+  if (duration === undefined) {
+    duration = new Temporal.Duration(0, 0, 0, 0, 0, 0, 0, deltaMs);
+    if (stepDurationCache.size >= STEP_DURATION_CACHE_LIMIT) {
+      const oldest = stepDurationCache.keys().next().value;
+      if (oldest !== undefined) stepDurationCache.delete(oldest);
+    }
+    stepDurationCache.set(deltaMs, duration);
+  }
+  lastStepDeltaMs = deltaMs;
+  lastStepDuration = duration;
+  return duration;
+}
+
+/** Cached Gregorian day-offset pattern for a MONTHLY (28 states) or YEARLY (14 states) period. */
+interface GregorianPeriodPattern {
+  /** Ascending, distinct day offsets relative to period start (day 1 -> 0; BYWEEKNO may spill outside 0..365). */
+  readonly dayOffsets: readonly number[];
+  /** Total candidates before BYSETPOS, including any unselected middle days omitted from storage. */
+  readonly candidates: number;
+  /** Candidate count after BYSETPOS. */
+  readonly count: number;
+  /** Ascending, distinct candidate indices BYSETPOS keeps; absent without BYSETPOS. */
+  readonly selected?: readonly number[];
+}
+
+const EMPTY_PERIOD_PATTERN: GregorianPeriodPattern = {
+  dayOffsets: [],
+  candidates: 0,
+  count: 0,
+};
+
+let midnightPlainTimeCache: Temporal.PlainTime | undefined;
+function getMidnightPlainTime(): Temporal.PlainTime {
+  return (midnightPlainTimeCache ??= new Temporal.PlainTime(0, 0, 0));
+}
 
 type NumericQueryResult<T> = {handled: true; value: T} | {handled: false};
 
@@ -53,20 +105,10 @@ interface NumericQueryPlan {
   readonly maximumCount: number;
   /** Select from the COUNT-bounded sequence, including the first item past UNTIL. */
   select(index: number): NumericCandidate | null;
+  /** Zero-allocation epochMilliseconds lookup for index, or NaN if invalid. */
+  epochAt?(index: number): number;
   /** First occurrence index whose instant is >= target, or > target when strict. */
   lowerBound(targetEpochNanoseconds: bigint, strict: boolean): number;
-}
-
-/** A MONTHLY or YEARLY period of a numeric plan, without its candidates. */
-interface NumericPeriodShape {
-  /** Ascending, distinct epoch days. */
-  readonly days: number[];
-  /** Days x time slots, before BYSETPOS. */
-  readonly candidates: number;
-  /** Candidates after BYSETPOS. */
-  readonly count: number;
-  /** Ascending, distinct candidate indices BYSETPOS keeps; absent without BYSETPOS. */
-  readonly selected?: number[];
 }
 
 /**
@@ -82,8 +124,10 @@ interface PeriodQueryPlan {
   readonly candidatesPerPeriod: number;
   /** Recurrence period whose span contains a wall-clock (as-if-UTC) time. */
   periodOfWall(wallMilliseconds: number): number;
-  /** Ascending wall-clock milliseconds of a period's occurrences, after BYSETPOS. */
-  wallsForPeriod(period: number): number[] | null;
+  /** Zero-allocation cached pattern for the period, or null if out of safe range. */
+  patternForPeriod?(period: number): GregorianPeriodPattern | null;
+  /** Proleptic Gregorian epoch day corresponding to dayOffset=0 for the period. */
+  baseDayForPeriod?(period: number): number;
   /**
    * With BYSETPOS, the wall-clock span of a period's candidates. A skipped
    * wall time is omitted before ranking, so a gap anywhere in it can change
@@ -173,7 +217,12 @@ class TimeSlots {
 }
 
 /** Valid BYSETPOS ranks in occurrence order. Positive and negative positions can name the same rank. */
-function selectedPeriodIndices(count: number, positions: readonly number[]): number[] {
+function selectedPeriodIndices(count: number, positions: readonly number[]): readonly number[] {
+  if (positions.length === 1) {
+    const position = positions[0]!;
+    const index = position > 0 ? position - 1 : count + position;
+    return index >= 0 && index < count ? [index] : [];
+  }
   const indices: number[] = [];
   for (const position of positions) {
     const index = position > 0 ? position - 1 : count + position;
@@ -218,6 +267,78 @@ function weekdayMask(days: readonly number[] | undefined): number {
 
 function includesIsoWeekday(mask: number, day: number): boolean {
   return mask === 0 || (mask & (1 << (day - 1))) !== 0;
+}
+
+function monthMask(months: readonly number[] | undefined): number {
+  let mask = 0;
+  for (const month of months ?? []) {
+    mask |= 1 << month;
+  }
+  return mask;
+}
+
+function matchesNumericList(value: number, constraints: readonly number[], maxPositiveValue: number): boolean {
+  for (let i = 0; i < constraints.length; i++) {
+    const c = constraints[i]!;
+    const target = c > 0 ? c : maxPositiveValue + c + 1;
+    if (value === target) return true;
+  }
+  return false;
+}
+
+function gregorianMonthDayOfYearDay(
+  isLeap: boolean,
+  dayOfYear: number,
+): {month: number; day: number; daysInMonth: number} {
+  const cum = isLeap ? GREGORIAN_CUMULATIVE_DAYS_LEAP : GREGORIAN_CUMULATIVE_DAYS_COMMON;
+  let month = Math.min(12, Math.floor((dayOfYear - 1) / 30) + 1);
+  while (month < 12 && dayOfYear > cum[month]!) month++;
+  while (month > 1 && dayOfYear <= cum[month - 1]!) month--;
+  return {
+    month,
+    day: dayOfYear - cum[month - 1]!,
+    daysInMonth: cum[month]! - cum[month - 1]!,
+  };
+}
+
+/** Proleptic Gregorian civil date fields of an epoch day (inverse of gregorianEpochDay). */
+function gregorianCivilOfEpochDay(epochDay: number): {
+  year: number;
+  month: number;
+  day: number;
+  dayOfYear: number;
+  daysInMonth: number;
+  daysInYear: number;
+} {
+  const shifted = epochDay + 719_468;
+  const era = Math.floor(shifted / 146_097);
+  const dayOfEra = shifted - era * 146_097;
+  const yearOfEra = Math.floor(
+    (dayOfEra - Math.floor(dayOfEra / 1_460) + Math.floor(dayOfEra / 36_524) - Math.floor(dayOfEra / 146_096)) / 365,
+  );
+  const marchDayOfYear = dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100));
+  const shiftedMonth = Math.floor((5 * marchDayOfYear + 2) / 153);
+  const day = marchDayOfYear - Math.floor((153 * shiftedMonth + 2) / 5) + 1;
+  const month = shiftedMonth + (shiftedMonth < 10 ? 3 : -9);
+  const year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
+  const isLeap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const cum = isLeap ? GREGORIAN_CUMULATIVE_DAYS_LEAP : GREGORIAN_CUMULATIVE_DAYS_COMMON;
+  const dayOfYear = cum[month - 1]! + day;
+  const daysInMonth = month === 2 && isLeap ? 29 : GREGORIAN_MONTH_LENGTHS[month - 1]!;
+  return {year, month, day, dayOfYear, daysInMonth, daysInYear: isLeap ? 366 : 365};
+}
+
+function isoWeekInfoOfEpochDay(epochDay: number): {week: number; lastWeek: number} {
+  const dow = isoDayOfWeekOfEpochDay(epochDay);
+  const thursdayDay = epochDay + (4 - dow);
+  const {year} = gregorianYearMonthOfEpochDay(thursdayDay);
+  const jan1Day = gregorianEpochDay(year, 1, 1);
+  const jan1Dow = isoDayOfWeekOfEpochDay(jan1Day);
+  const firstThursdayDay = jan1Day + ((4 - jan1Dow + 7) % 7);
+  const week = Math.floor((thursdayDay - firstThursdayDay) / 7) + 1;
+  const isLeap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const lastWeek = jan1Dow === 4 || (isLeap && jan1Dow === 3) ? 53 : 52;
+  return {week, lastWeek};
 }
 
 function floorDivBigInt(dividend: bigint, divisor: bigint): bigint {
@@ -887,11 +1008,15 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private readonly parsedByDayTokens?: Array<{ord: number; weekday: Weekday; isoDay: number}>;
   private readonly simpleByDayIsoDays?: number[];
   private readonly allByDayIsoDays?: number[];
+  private readonly simpleByDayMask: number;
+  private readonly allByDayMask: number;
   private readonly hasOrdinalByDay: boolean;
   private readonly canUseEpochMillisecondsPrecisionFlag: boolean;
   private timeSlotsCache?: TimeSlots;
   private gregorianMonthDayPatterns?: number[][];
+  private gregorianPeriodPatterns?: Array<GregorianPeriodPattern | undefined>;
   private readonly numericByMonths?: number[];
+  private readonly numericByMonthMask: number;
   private exDateEpochNs?: Set<bigint>;
   private sortedRDatesCache?: Temporal.ZonedDateTime[];
   private allResultCache?: Temporal.ZonedDateTime[];
@@ -899,6 +1024,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private outputConstructorFastPathAvailable?: boolean;
   private zoneResolver?: ZoneOffsetResolver;
   private emitAnchorZdt?: Temporal.ZonedDateTime;
+  private emitAnchorEpochMs?: number;
+  private originalDtstartEpochMsCache?: number;
   private numericQueryPlanCache: NumericQueryPlan | null | undefined;
   private periodQueryPlanCache: PeriodQueryPlan | null | undefined;
   private dtstartIsOccurrenceCache?: boolean;
@@ -921,27 +1048,37 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return date as unknown as TOutput;
     }
 
+    return this.constructPublicDate(date.epochNanoseconds, date.timeZoneId, date.calendarId, date);
+  }
+
+  private constructPublicDate(
+    epochNanoseconds: bigint,
+    timeZone: string,
+    calendar: string,
+    date?: PolyfillZonedDateTime,
+  ): TOutput {
+    const outputConstructor = this.outputTemporal!.ZonedDateTime;
     if (this.outputConstructorFastPathAvailable !== false) {
       try {
-        const ConstructableZonedDateTime = outputConstructor as unknown as new (
+        const Constructable = outputConstructor as unknown as new (
           epochNanoseconds: bigint,
           timeZone: string,
-          calendar?: string,
+          calendar: string,
         ) => TOutput;
-        const converted = new ConstructableZonedDateTime(date.epochNanoseconds, date.timeZoneId, date.calendarId);
+        const value = new Constructable(epochNanoseconds, timeZone, calendar);
         this.outputConstructorFastPathAvailable = true;
-        return converted;
+        return value;
       } catch {
-        // Some implementation adapters intentionally expose only `.from()`.
-        // Remember that capability once and retain the documented fallback.
+        // Only from(string) is required. A constructor can reject an individual value.
         this.outputConstructorFastPathAvailable = false;
       }
     }
-    return outputConstructor.from(date.toString());
+    return outputConstructor.from((date ?? new Temporal.ZonedDateTime(epochNanoseconds, timeZone, calendar)).toString());
   }
 
   private toPublicDates(dates: PolyfillZonedDateTime[]): TOutput[] {
-    if (!this.outputTemporal || (this.outputTemporal.ZonedDateTime as unknown) === Temporal.ZonedDateTime) {
+    const outputConstructor = this.outputTemporal?.ZonedDateTime;
+    if (!outputConstructor || (outputConstructor as unknown) === Temporal.ZonedDateTime) {
       return dates as unknown as TOutput[];
     }
     return dates.map((date) => this.toPublicDate(date)!);
@@ -1028,15 +1165,28 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       throw new Error('maxCandidateEvaluations must be a positive safe integer');
     }
     this.includeDtstart = manual.includeDtstart ?? false; // Default to RFC 5545 compliant behavior
-    this.parsedByDayTokens = this.buildParsedByDayTokens(this.opts.byDay);
-    this.simpleByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, false);
-    this.allByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, true);
-    this.hasOrdinalByDay = this.parsedByDayTokens?.some((token) => token.ord !== 0) ?? false;
+    if (this.opts.byDay?.length) {
+      this.parsedByDayTokens = this.buildParsedByDayTokens(this.opts.byDay);
+      this.simpleByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, false);
+      this.allByDayIsoDays = this.buildByDayIsoDays(this.parsedByDayTokens, true);
+      this.simpleByDayMask = weekdayMask(this.simpleByDayIsoDays);
+      this.allByDayMask = weekdayMask(this.allByDayIsoDays);
+      this.hasOrdinalByDay = this.parsedByDayTokens?.some((token) => token.ord !== 0) ?? false;
+    } else {
+      this.simpleByDayMask = 0;
+      this.allByDayMask = 0;
+      this.hasOrdinalByDay = false;
+    }
     this.canUseEpochMillisecondsPrecisionFlag =
       this.originalDtstart.microsecond === 0 &&
       this.originalDtstart.nanosecond === 0 &&
       (!this.opts.until || (this.opts.until.microsecond === 0 && this.opts.until.nanosecond === 0));
-    this.numericByMonths = this.opts.byMonth?.filter((value): value is number => typeof value === 'number');
+    if (this.opts.byMonth?.length) {
+      this.numericByMonths = this.opts.byMonth.filter((value): value is number => typeof value === 'number');
+      this.numericByMonthMask = monthMask(this.numericByMonths);
+    } else {
+      this.numericByMonthMask = 0;
+    }
   }
 
   private buildParsedByDayTokens(byDay?: string[]) {
@@ -2207,6 +2357,26 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private hasPossibleYearDayWeekNoCombination(): boolean {
     if (!this.opts.byYearDay || !this.opts.byWeekNo) return true;
 
+    if (this.originalDtstart.calendarId === 'iso8601' || this.originalDtstart.calendarId === 'gregory') {
+      const byYearDay = this.opts.byYearDay;
+      const byWeekNo = this.opts.byWeekNo;
+      for (let year = 2000; year < 2400; year++) {
+        const daysInYear = this.isGregorianLeapYear(year) ? 366 : 365;
+        const jan1Day = gregorianEpochDay(year, 1, 1);
+        for (let i = 0; i < byYearDay.length; i++) {
+          const yearDay = byYearDay[i]!;
+          const resolvedDay = yearDay > 0 ? yearDay : daysInYear + yearDay + 1;
+          if (resolvedDay >= 1 && resolvedDay <= daysInYear) {
+            const {week, lastWeek} = isoWeekInfoOfEpochDay(jan1Day + resolvedDay - 1);
+            if (matchesNumericList(week, byWeekNo, lastWeek)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+
     let yearStart = this.originalDtstart.with({
       year: 2000,
       month: 1,
@@ -2261,15 +2431,31 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       const nearestPosition =
         bySetPos?.reduce((nearest, position) => Math.min(nearest, Math.abs(position)), Infinity) ?? 1;
       let never = true;
-      try {
-        const firstYear = this.originalDtstart.toPlainDate().with({month: 1, day: 1});
+      if (
+        !(byWeekNo && this.hasOrdinalByDay) &&
+        !byMonth?.some((v) => typeof v !== 'number') &&
+        this.timeSlots?.length
+      ) {
+        const startYear = this.originalDtstart.year;
         for (let k = 0; never && k < 400; k++) {
-          const days = this.generateYearlyDateCandidates(firstYear.add({years: k * interval})).length;
-          never = days * timesPerDay < nearestPosition;
+          const year = startYear + k * interval;
+          if (!Number.isSafeInteger(year) || year <= -271_821 || year >= 275_760) {
+            never = false;
+            break;
+          }
+          never = this.getGregorianYearlyPattern(year).candidates < nearestPosition;
         }
-      } catch {
-        // A year outside the supported range: leave the decision to the search
-        never = false;
+      } else {
+        try {
+          const firstYear = this.originalDtstart.toPlainDate().with({month: 1, day: 1});
+          for (let k = 0; never && k < 400; k++) {
+            const days = this.generateYearlyDateCandidates(firstYear.add({years: k * interval})).length;
+            never = days * timesPerDay < nearestPosition;
+          }
+        } catch {
+          // A year outside the supported range: leave the decision to the search
+          never = false;
+        }
       }
       this.yearlyDaysNeverMatchCache = never;
     }
@@ -2437,10 +2623,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return true; // continue
   }
 
-  private canUseUtcLinearFastPath(iterator?: InternalRRuleTemporalIterator): boolean {
+  private canUseUtcLinearFastPath(): boolean {
     // RDATE and EXDATE are applied to the COUNT-bounded result in allInternal(),
     // as for every other non-streaming generator.
-    if (iterator || !this.canUseUtcCalendarFastPaths() || this.opts.rscale) {
+    if (!this.canUseUtcCalendarFastPaths() || this.opts.rscale) {
       return false;
     }
 
@@ -2465,9 +2651,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private canUseUtcWeeklyFastPath(iterator?: InternalRRuleTemporalIterator): boolean {
+  private canUseUtcWeeklyFastPath(): boolean {
     return (
-      !iterator &&
       this.canUseUtcCalendarFastPaths() &&
       this.opts.freq === 'WEEKLY' &&
       !this.opts.rscale &&
@@ -2483,9 +2668,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     );
   }
 
-  private canUseUtcMonthlyFastPath(iterator?: InternalRRuleTemporalIterator): boolean {
+  private canUseUtcMonthlyFastPath(): boolean {
     return (
-      !iterator &&
       this.canUseUtcCalendarFastPaths() &&
       this.opts.freq === 'MONTHLY' &&
       !this.opts.rscale &&
@@ -2533,6 +2717,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     maximumCount: number,
     select: (index: number) => NumericCandidate | null,
     directLowerBound?: (targetEpochNanoseconds: bigint, strict: boolean) => number,
+    epochAt?: (index: number) => number,
   ): NumericQueryPlan | null {
     const first = select(0);
     const last = select(maximumCount - 1);
@@ -2556,13 +2741,25 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       const targetMilliseconds = firstMillisecondFrom(targetEpochNanoseconds, strict);
       let low = 0;
       let upper = high;
-      while (low < upper) {
-        const middle = low + Math.floor((upper - low) / 2);
-        const candidate = select(middle);
-        if (!candidate || candidate.epochMilliseconds >= targetMilliseconds) {
-          upper = middle;
-        } else {
-          low = middle + 1;
+      if (epochAt) {
+        while (low < upper) {
+          const middle = low + Math.floor((upper - low) / 2);
+          const epochMilliseconds = epochAt(middle);
+          if (Number.isNaN(epochMilliseconds) || epochMilliseconds >= targetMilliseconds) {
+            upper = middle;
+          } else {
+            low = middle + 1;
+          }
+        }
+      } else {
+        while (low < upper) {
+          const middle = low + Math.floor((upper - low) / 2);
+          const candidate = select(middle);
+          if (!candidate || candidate.epochMilliseconds >= targetMilliseconds) {
+            upper = middle;
+          } else {
+            low = middle + 1;
+          }
         }
       }
       return low;
@@ -2580,6 +2777,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         if (!Number.isSafeInteger(index) || index < 0 || index >= maximumCount) return null;
         return select(index);
       },
+      epochAt: epochAt
+        ? (index) => {
+            if (!Number.isSafeInteger(index) || index < 0 || index >= maximumCount) return Number.NaN;
+            return epochAt(index);
+          }
+        : undefined,
       lowerBound: (targetEpochNanoseconds, strict) => findLowerBound(targetEpochNanoseconds, strict, count),
     };
   }
@@ -2614,9 +2817,14 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return null;
     }
 
-    const select = (index: number): NumericCandidate | null => {
+    const epochAt = (index: number): number => {
       const epochMilliseconds = startMilliseconds + index * stepMilliseconds;
-      if (!isSafeTemporalEpochMilliseconds(epochMilliseconds)) return null;
+      return isSafeTemporalEpochMilliseconds(epochMilliseconds) ? epochMilliseconds : Number.NaN;
+    };
+
+    const select = (index: number): NumericCandidate | null => {
+      const epochMilliseconds = epochAt(index);
+      if (Number.isNaN(epochMilliseconds)) return null;
       return {epochMilliseconds, periodIndex: index, occurrenceIndex: index};
     };
 
@@ -2633,15 +2841,22 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return Number(rawIndex);
     };
 
-    return this.createNumericQueryPlan('fixed-step', maximumCount, select, directLowerBound);
+    return this.createNumericQueryPlan('fixed-step', maximumCount, select, directLowerBound, epochAt);
   }
 
   private resolveNumericWallMilliseconds(wallMilliseconds: number): number | null {
     if (!isSafeTemporalEpochMilliseconds(wallMilliseconds)) return null;
     if (this.tzid === 'UTC') return wallMilliseconds;
-    const resolution = this.getZoneResolver().epochMsForWall(wallMilliseconds);
-    if (resolution.pushed || !isSafeTemporalEpochMilliseconds(resolution.epochMs)) return null;
-    return resolution.epochMs;
+    const epochMs = this.getZoneResolver().resolveWallEpochMs(wallMilliseconds);
+    if (Number.isNaN(epochMs) || !isSafeTemporalEpochMilliseconds(epochMs)) return null;
+    return epochMs;
+  }
+
+  private resolveNumericWallMsFast(wallMilliseconds: number, resolver: ZoneOffsetResolver | undefined): number {
+    if (!isSafeTemporalEpochMilliseconds(wallMilliseconds)) return Number.NaN;
+    if (!resolver) return wallMilliseconds;
+    const epochMs = resolver.resolveWallEpochMs(wallMilliseconds);
+    return !Number.isNaN(epochMs) && isSafeTemporalEpochMilliseconds(epochMs) ? epochMs : Number.NaN;
   }
 
   private numericQueryGapHazard(timeOfDayMilliseconds: number | TimeSlots, lastEpochMilliseconds: number): boolean {
@@ -2683,20 +2898,97 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       }
       if (matchingPeriodOffsets.length === 0) return null;
 
+      const isUtc = this.tzid === 'UTC';
+      const resolver = isUtc ? undefined : this.getZoneResolver();
+      const matchCount = matchingPeriodOffsets.length;
+      const epochAt = isUtc
+        ? (index: number): number => {
+            const cycleIndex = Math.floor(index / matchCount);
+            const offsetIndex = index - cycleIndex * matchCount;
+            const periodIndex = cycleIndex * cyclePeriods + matchingPeriodOffsets[offsetIndex]!;
+            const dayDelta = (firstMatchingStep + periodIndex) * interval;
+            if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return Number.NaN;
+            const wall = startWallMilliseconds + dayDelta * MS_PER_DAY;
+            return isSafeTemporalEpochMilliseconds(wall) ? wall : Number.NaN;
+          }
+        : (index: number): number => {
+            const cycleIndex = Math.floor(index / matchCount);
+            const offsetIndex = index - cycleIndex * matchCount;
+            const periodIndex = cycleIndex * cyclePeriods + matchingPeriodOffsets[offsetIndex]!;
+            const dayDelta = (firstMatchingStep + periodIndex) * interval;
+            if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return Number.NaN;
+            return this.resolveNumericWallMsFast(startWallMilliseconds + dayDelta * MS_PER_DAY, resolver);
+          };
+
       const select = (index: number): NumericCandidate | null => {
-        const cycleIndex = Math.floor(index / matchingPeriodOffsets.length);
-        const offsetIndex = index % matchingPeriodOffsets.length;
+        const cycleIndex = Math.floor(index / matchCount);
+        const offsetIndex = index - cycleIndex * matchCount;
         const periodIndex = cycleIndex * cyclePeriods + matchingPeriodOffsets[offsetIndex]!;
-        const rawPeriodIndex = firstMatchingStep + periodIndex;
-        const dayDelta = rawPeriodIndex * interval;
+        const dayDelta = (firstMatchingStep + periodIndex) * interval;
         if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return null;
-        const wallMilliseconds = startWallMilliseconds + dayDelta * MS_PER_DAY;
-        const epochMilliseconds = this.resolveNumericWallMilliseconds(wallMilliseconds);
-        if (epochMilliseconds === null) return null;
+        const wall = startWallMilliseconds + dayDelta * MS_PER_DAY;
+        const epochMilliseconds = isUtc
+          ? isSafeTemporalEpochMilliseconds(wall)
+            ? wall
+            : Number.NaN
+          : this.resolveNumericWallMsFast(wall, resolver);
+        if (Number.isNaN(epochMilliseconds)) return null;
         return {epochMilliseconds, periodIndex, occurrenceIndex: index};
       };
 
-      const plan = this.createNumericQueryPlan('daily', maximumCount, select);
+      let directLowerBound: ((targetEpochNanoseconds: bigint, strict: boolean) => number) | undefined;
+      if (isUtc) {
+        const firstMs = epochAt(0);
+        const lastMs = epochAt(maximumCount - 1);
+        const stepMs = interval * MS_PER_DAY;
+        const cycleSpanMs = cyclePeriods * stepMs;
+        if (
+          !Number.isNaN(firstMs) &&
+          !Number.isNaN(lastMs) &&
+          Number.isSafeInteger(cycleSpanMs) &&
+          cycleSpanMs > 0 &&
+          Number.isSafeInteger(lastMs - firstMs)
+        ) {
+          if (matchCount === 1 && cyclePeriods === 1) {
+            directLowerBound = (targetEpochNanoseconds: bigint, strict: boolean): number => {
+              const targetMs = firstMillisecondFrom(targetEpochNanoseconds, strict);
+              if (targetMs <= firstMs) return 0;
+              if (targetMs > lastMs) return maximumCount;
+              const delta = targetMs - firstMs;
+              let idx = Math.ceil(delta / stepMs);
+              if (idx > 0 && (idx - 1) * stepMs >= delta) idx--;
+              else if (idx * stepMs < delta) idx++;
+              return idx >= maximumCount ? maximumCount : idx;
+            };
+          } else {
+            directLowerBound = (targetEpochNanoseconds: bigint, strict: boolean): number => {
+              const targetMs = firstMillisecondFrom(targetEpochNanoseconds, strict);
+              if (targetMs <= firstMs) return 0;
+              if (targetMs > lastMs) return maximumCount;
+              const delta = targetMs - firstMs;
+              let c = Math.floor(delta / cycleSpanMs);
+              let rem = delta - c * cycleSpanMs;
+              if (rem < 0) {
+                c--;
+                rem += cycleSpanMs;
+              } else if (rem >= cycleSpanMs) {
+                c++;
+                rem -= cycleSpanMs;
+              }
+              for (let j = 0; j < matchCount; j++) {
+                if (matchingPeriodOffsets[j]! * stepMs >= rem) {
+                  const idx = c * matchCount + j;
+                  return idx >= maximumCount ? maximumCount : idx;
+                }
+              }
+              const nextIdx = (c + 1) * matchCount;
+              return nextIdx >= maximumCount ? maximumCount : nextIdx;
+            };
+          }
+        }
+      }
+
+      const plan = this.createNumericQueryPlan('daily', maximumCount, select, directLowerBound, epochAt);
       const last = plan?.select(maximumCount - 1);
       if (last && this.numericQueryGapHazard(timeOfDayMilliseconds, last.epochMilliseconds)) return null;
       return plan;
@@ -2736,31 +3028,129 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const cycleLength = cyclePeriodOffsets.length * slotCount;
     if (firstCount === 0 && cycleLength === 0) return null;
 
+    const isUtc = this.tzid === 'UTC';
+    const resolver = isUtc ? undefined : this.getZoneResolver();
+    const epochAt = isUtc
+      ? (index: number): number => {
+          if (index < firstCount) {
+            const wall = firstEpochDay * MS_PER_DAY + timeSlotOffsets.at(firstSkip + index);
+            return isSafeTemporalEpochMilliseconds(wall) ? wall : Number.NaN;
+          }
+          if (cycleLength === 0) return Number.NaN;
+          const remainingIndex = index - firstCount;
+          const cycleIndex = Math.floor(remainingIndex / cycleLength);
+          const indexWithinCycle = remainingIndex - cycleIndex * cycleLength;
+          const periodOffset = cyclePeriodOffsets[Math.floor(indexWithinCycle / slotCount)]!;
+          const periodIndex = 1 + cycleIndex * cyclePeriods + periodOffset;
+          const dayDelta = firstDayOffset + periodIndex * interval;
+          if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return Number.NaN;
+          const wall = (startEpochDay + dayDelta) * MS_PER_DAY + timeSlotOffsets.at(indexWithinCycle % slotCount);
+          return isSafeTemporalEpochMilliseconds(wall) ? wall : Number.NaN;
+        }
+      : (index: number): number => {
+          if (index < firstCount) {
+            return this.resolveNumericWallMsFast(
+              firstEpochDay * MS_PER_DAY + timeSlotOffsets.at(firstSkip + index),
+              resolver,
+            );
+          }
+          if (cycleLength === 0) return Number.NaN;
+          const remainingIndex = index - firstCount;
+          const cycleIndex = Math.floor(remainingIndex / cycleLength);
+          const indexWithinCycle = remainingIndex - cycleIndex * cycleLength;
+          const periodOffset = cyclePeriodOffsets[Math.floor(indexWithinCycle / slotCount)]!;
+          const periodIndex = 1 + cycleIndex * cyclePeriods + periodOffset;
+          const dayDelta = firstDayOffset + periodIndex * interval;
+          if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return Number.NaN;
+          return this.resolveNumericWallMsFast(
+            (startEpochDay + dayDelta) * MS_PER_DAY + timeSlotOffsets.at(indexWithinCycle % slotCount),
+            resolver,
+          );
+        };
+
     const select = (index: number): NumericCandidate | null => {
       if (index < firstCount) {
-        const epochMilliseconds = this.resolveNumericWallMilliseconds(
-          firstEpochDay * MS_PER_DAY + timeSlotOffsets.at(firstSkip + index),
-        );
-        if (epochMilliseconds === null) return null;
+        const wall = firstEpochDay * MS_PER_DAY + timeSlotOffsets.at(firstSkip + index);
+        const epochMilliseconds = isUtc
+          ? isSafeTemporalEpochMilliseconds(wall)
+            ? wall
+            : Number.NaN
+          : this.resolveNumericWallMsFast(wall, resolver);
+        if (Number.isNaN(epochMilliseconds)) return null;
         return {epochMilliseconds, periodIndex: 0, occurrenceIndex: index};
       }
       if (cycleLength === 0) return null;
 
       const remainingIndex = index - firstCount;
       const cycleIndex = Math.floor(remainingIndex / cycleLength);
-      const indexWithinCycle = remainingIndex % cycleLength;
+      const indexWithinCycle = remainingIndex - cycleIndex * cycleLength;
       const periodOffset = cyclePeriodOffsets[Math.floor(indexWithinCycle / slotCount)]!;
       const periodIndex = 1 + cycleIndex * cyclePeriods + periodOffset;
       const dayDelta = firstDayOffset + periodIndex * interval;
       if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(dayDelta)) return null;
       const wallMilliseconds =
         (startEpochDay + dayDelta) * MS_PER_DAY + timeSlotOffsets.at(indexWithinCycle % slotCount);
-      const epochMilliseconds = this.resolveNumericWallMilliseconds(wallMilliseconds);
-      if (epochMilliseconds === null) return null;
+      const epochMilliseconds = isUtc
+        ? isSafeTemporalEpochMilliseconds(wallMilliseconds)
+          ? wallMilliseconds
+          : Number.NaN
+        : this.resolveNumericWallMsFast(wallMilliseconds, resolver);
+      if (Number.isNaN(epochMilliseconds)) return null;
       return {epochMilliseconds, periodIndex, occurrenceIndex: index};
     };
 
-    const plan = this.createNumericQueryPlan('daily', maximumCount, select);
+    let directLowerBound: ((targetEpochNanoseconds: bigint, strict: boolean) => number) | undefined;
+    if (isUtc) {
+      const firstMs = epochAt(0);
+      const lastMs = epochAt(maximumCount - 1);
+      const stepMs = interval * MS_PER_DAY;
+      const cycleSpanMs = cyclePeriods * stepMs;
+      const firstDayMs = firstEpochDay * MS_PER_DAY;
+      const cycleBaseMs = (firstEpochDay + interval) * MS_PER_DAY;
+      const lastSlotOffset = timeSlotOffsets.at(slotCount - 1);
+      if (
+        !Number.isNaN(firstMs) &&
+        !Number.isNaN(lastMs) &&
+        Number.isSafeInteger(cycleSpanMs) &&
+        cycleSpanMs > 0 &&
+        Number.isSafeInteger(lastMs - cycleBaseMs)
+      ) {
+        const cycleDayCount = cyclePeriodOffsets.length;
+        directLowerBound = (targetEpochNanoseconds: bigint, strict: boolean): number => {
+          const targetMs = firstMillisecondFrom(targetEpochNanoseconds, strict);
+          if (targetMs <= firstMs) return 0;
+          if (targetMs > lastMs) return maximumCount;
+          if (firstCount > 0 && targetMs <= firstDayMs + lastSlotOffset) {
+            const idx = timeSlotOffsets.lowerBound(targetMs - firstDayMs) - firstSkip;
+            return idx <= 0 ? 0 : idx >= maximumCount ? maximumCount : idx;
+          }
+          if (cycleLength === 0) return firstCount >= maximumCount ? maximumCount : firstCount;
+          if (targetMs <= cycleBaseMs) return firstCount >= maximumCount ? maximumCount : firstCount;
+          const delta = targetMs - cycleBaseMs;
+          let c = Math.floor(delta / cycleSpanMs);
+          let rem = delta - c * cycleSpanMs;
+          if (rem < 0) {
+            c--;
+            rem += cycleSpanMs;
+          } else if (rem >= cycleSpanMs) {
+            c++;
+            rem -= cycleSpanMs;
+          }
+          for (let p = 0; p < cycleDayCount; p++) {
+            const dayStartRem = cyclePeriodOffsets[p]! * stepMs;
+            if (dayStartRem + lastSlotOffset >= rem) {
+              const slotIdx = timeSlotOffsets.lowerBound(rem - dayStartRem);
+              const idx = firstCount + c * cycleLength + p * slotCount + slotIdx;
+              return idx >= maximumCount ? maximumCount : idx;
+            }
+          }
+          const nextIdx = firstCount + (c + 1) * cycleLength;
+          return nextIdx >= maximumCount ? maximumCount : nextIdx;
+        };
+      }
+    }
+
+    const plan = this.createNumericQueryPlan('daily', maximumCount, select, directLowerBound, epochAt);
     const last = plan?.select(maximumCount - 1);
     if (last && this.numericQueryGapHazard(timeSlotOffsets, last.epochMilliseconds)) {
       return null;
@@ -2776,7 +3166,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const slotCount = timeSlotOffsets.length;
 
     const startEpochMilliseconds = this.originalDtstart.epochMilliseconds;
-    const startWallMilliseconds = this.tzid === 'UTC' ? startEpochMilliseconds : this.wallMsOf(this.originalDtstart);
+    const isUtc = this.tzid === 'UTC';
+    const startWallMilliseconds = isUtc ? startEpochMilliseconds : this.wallMsOf(this.originalDtstart);
     const startEpochDay = Math.floor(startWallMilliseconds / MS_PER_DAY);
     const startDayOfWeek = isoDayOfWeekOfEpochDay(startEpochDay);
     const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
@@ -2789,31 +3180,126 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const firstWeekStartDay = startEpochDay - weekStartOffset;
     // A week's candidates are its days x slots in ascending order: candidate k
     // is day k / slotCount at slot k % slotCount.
-    const weekLength = dayOffsets.length * slotCount;
+    const dayCount = dayOffsets.length;
+    const weekLength = dayCount * slotCount;
     const weekWall = (weekStartDay: number, k: number) =>
       (weekStartDay + dayOffsets[Math.floor(k / slotCount)]!) * MS_PER_DAY + timeSlotOffsets.at(k % slotCount);
 
     const firstSkip = this.numericFirstPeriodSkip(weekLength, (k) => weekWall(firstWeekStartDay, k));
     if (firstSkip === null) return null;
     const firstCount = weekLength - firstSkip;
+    const stepDays = this.opts.interval! * 7;
+    const resolver = isUtc ? undefined : this.getZoneResolver();
+
+    const epochAt = isUtc
+      ? (index: number): number => {
+          if (index < firstCount) {
+            const wall = weekWall(firstWeekStartDay, firstSkip + index);
+            return isSafeTemporalEpochMilliseconds(wall) ? wall : Number.NaN;
+          }
+          const remainingIndex = index - firstCount;
+          const periodIndex = 1 + Math.floor(remainingIndex / weekLength);
+          const weekDelta = periodIndex * stepDays;
+          if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(weekDelta)) return Number.NaN;
+          const wall = weekWall(firstWeekStartDay + weekDelta, remainingIndex % weekLength);
+          return isSafeTemporalEpochMilliseconds(wall) ? wall : Number.NaN;
+        }
+      : (index: number): number => {
+          if (index < firstCount) {
+            return this.resolveNumericWallMsFast(weekWall(firstWeekStartDay, firstSkip + index), resolver);
+          }
+          const remainingIndex = index - firstCount;
+          const periodIndex = 1 + Math.floor(remainingIndex / weekLength);
+          const weekDelta = periodIndex * stepDays;
+          if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(weekDelta)) return Number.NaN;
+          return this.resolveNumericWallMsFast(
+            weekWall(firstWeekStartDay + weekDelta, remainingIndex % weekLength),
+            resolver,
+          );
+        };
 
     const select = (index: number): NumericCandidate | null => {
       if (index < firstCount) {
-        const epochMilliseconds = this.resolveNumericWallMilliseconds(weekWall(firstWeekStartDay, firstSkip + index));
-        if (epochMilliseconds === null) return null;
+        const wall = weekWall(firstWeekStartDay, firstSkip + index);
+        const epochMilliseconds = isUtc
+          ? isSafeTemporalEpochMilliseconds(wall)
+            ? wall
+            : Number.NaN
+          : this.resolveNumericWallMsFast(wall, resolver);
+        if (Number.isNaN(epochMilliseconds)) return null;
         return {epochMilliseconds, periodIndex: 0, occurrenceIndex: index};
       }
       const remainingIndex = index - firstCount;
       const periodIndex = 1 + Math.floor(remainingIndex / weekLength);
-      const weekDelta = periodIndex * this.opts.interval! * 7;
+      const weekDelta = periodIndex * stepDays;
       if (!Number.isSafeInteger(periodIndex) || !Number.isSafeInteger(weekDelta)) return null;
       const wallMilliseconds = weekWall(firstWeekStartDay + weekDelta, remainingIndex % weekLength);
-      const epochMilliseconds = this.resolveNumericWallMilliseconds(wallMilliseconds);
-      if (epochMilliseconds === null) return null;
+      const epochMilliseconds = isUtc
+        ? isSafeTemporalEpochMilliseconds(wallMilliseconds)
+          ? wallMilliseconds
+          : Number.NaN
+        : this.resolveNumericWallMsFast(wallMilliseconds, resolver);
+      if (Number.isNaN(epochMilliseconds)) return null;
       return {epochMilliseconds, periodIndex, occurrenceIndex: index};
     };
 
-    const plan = this.createNumericQueryPlan('weekly', maximumCount, select);
+    let directLowerBound: ((targetEpochNanoseconds: bigint, strict: boolean) => number) | undefined;
+    if (isUtc) {
+      const firstMs = epochAt(0);
+      const lastMs = epochAt(maximumCount - 1);
+      const weekStepMs = stepDays * MS_PER_DAY;
+      const firstWeekBaseMs = firstWeekStartDay * MS_PER_DAY;
+      const secondWeekBaseMs = (firstWeekStartDay + stepDays) * MS_PER_DAY;
+      const lastSlotOffset = timeSlotOffsets.at(slotCount - 1);
+      const firstWeekLastMs = firstWeekBaseMs + dayOffsets[dayCount - 1]! * MS_PER_DAY + lastSlotOffset;
+      if (
+        !Number.isNaN(firstMs) &&
+        !Number.isNaN(lastMs) &&
+        Number.isSafeInteger(weekStepMs) &&
+        weekStepMs > 0 &&
+        Number.isSafeInteger(lastMs - secondWeekBaseMs)
+      ) {
+        directLowerBound = (targetEpochNanoseconds: bigint, strict: boolean): number => {
+          const targetMs = firstMillisecondFrom(targetEpochNanoseconds, strict);
+          if (targetMs <= firstMs) return 0;
+          if (targetMs > lastMs) return maximumCount;
+          if (firstCount > 0 && targetMs <= firstWeekLastMs) {
+            const rem = targetMs - firstWeekBaseMs;
+            for (let d = 0; d < dayCount; d++) {
+              const dayStartRem = dayOffsets[d]! * MS_PER_DAY;
+              if (dayStartRem + lastSlotOffset >= rem) {
+                const slotIdx = timeSlotOffsets.lowerBound(rem - dayStartRem);
+                const k = d * slotCount + slotIdx - firstSkip;
+                return k <= 0 ? 0 : k >= maximumCount ? maximumCount : k;
+              }
+            }
+          }
+          if (targetMs <= secondWeekBaseMs) return firstCount >= maximumCount ? maximumCount : firstCount;
+          const delta = targetMs - secondWeekBaseMs;
+          let w = Math.floor(delta / weekStepMs);
+          let rem = delta - w * weekStepMs;
+          if (rem < 0) {
+            w--;
+            rem += weekStepMs;
+          } else if (rem >= weekStepMs) {
+            w++;
+            rem -= weekStepMs;
+          }
+          for (let d = 0; d < dayCount; d++) {
+            const dayStartRem = dayOffsets[d]! * MS_PER_DAY;
+            if (dayStartRem + lastSlotOffset >= rem) {
+              const slotIdx = timeSlotOffsets.lowerBound(rem - dayStartRem);
+              const idx = firstCount + w * weekLength + d * slotCount + slotIdx;
+              return idx >= maximumCount ? maximumCount : idx;
+            }
+          }
+          const nextIdx = firstCount + (w + 1) * weekLength;
+          return nextIdx >= maximumCount ? maximumCount : nextIdx;
+        };
+      }
+    }
+
+    const plan = this.createNumericQueryPlan('weekly', maximumCount, select, directLowerBound, epochAt);
     const last = plan?.select(maximumCount - 1);
     if (last && this.numericQueryGapHazard(timeSlotOffsets, last.epochMilliseconds)) {
       return null;
@@ -2829,45 +3315,36 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (this.opts.bySetPos && new Set(this.opts.bySetPos).size !== this.opts.bySetPos.length) return null;
 
     const startMonthIndex = this.originalDtstart.year * 12 + (this.originalDtstart.month - 1);
-    // The epoch days of generateMonthlyOccurrenceEpochsUtc(), without its time slots.
-    const daysForPeriod = (periodIndex: number): number[] | null => {
+    const patternForPeriod = (periodIndex: number): GregorianPeriodPattern | null => {
       const monthDelta = periodIndex * interval;
       const monthIndex = startMonthIndex + monthDelta;
       if (!Number.isSafeInteger(monthDelta) || !Number.isSafeInteger(monthIndex)) return null;
-      const {year, month} = this.monthIndexToYearMonth(monthIndex);
-      const days = this.generateMonthlyOccurrenceDaysUtc(year, month);
-      if (days.length === 0) return days;
-      const monthStartDay = gregorianEpochDay(year, month, 1);
-      if (!isSafeTemporalEpochMilliseconds(monthStartDay * MS_PER_DAY)) return [];
-      return days.map((day) => monthStartDay + day - 1);
+      const year = Math.floor(monthIndex / 12);
+      const month = monthIndex - year * 12 + 1;
+      const pattern = this.getGregorianMonthlyPattern(year, month);
+      if (pattern.count === 0) return pattern;
+      if (year <= -271_820 || year >= 275_759) {
+        const monthStartDay = gregorianEpochDay(year, month, 1);
+        if (!isSafeTemporalEpochMilliseconds(monthStartDay * MS_PER_DAY)) return EMPTY_PERIOD_PATTERN;
+      }
+      return pattern;
+    };
+    const baseDayForPeriod = (periodIndex: number): number => {
+      const monthIndex = startMonthIndex + periodIndex * interval;
+      const year = Math.floor(monthIndex / 12);
+      const month = monthIndex - year * 12 + 1;
+      return gregorianEpochDay(year, month, 1);
     };
 
     // Gregorian month/weekday shapes repeat after 4,800 months. Sampling
     // recurrence periods rather than every month preserves INTERVAL phase.
-    return this.buildCalendarNumericQueryPlan('monthly', maximumCount, 4_800 / gcd(interval, 4_800), daysForPeriod);
-  }
-
-  /**
-   * A MONTHLY or YEARLY period's candidates, sorted(days x time slots) and then
-   * narrowed by BYSETPOS, described by its day list alone. Days and slots are
-   * ascending and unique, and a slot is shorter than a day, so candidate k is
-   * day floor(k / S) at slot k % S, and BYSETPOS keeps the ascending, distinct
-   * indices it names. Null when the day list breaks that order.
-   */
-  private numericPeriodShape(days: number[] | null): NumericPeriodShape | null {
-    if (!days || !isStrictlyAscending(days)) return null;
-    const candidates = days.length * this.timeSlots!.length;
-    const positions = this.opts.bySetPos;
-    if (!positions?.length || candidates === 0) return {days, candidates, count: candidates};
-
-    const indices = selectedPeriodIndices(candidates, positions);
-    return {days, candidates, count: indices.length, selected: indices};
-  }
-
-  private numericPeriodWall(shape: NumericPeriodShape, occurrence: number): number {
-    const slots = this.timeSlots!;
-    const index = shape.selected ? shape.selected[occurrence]! : occurrence;
-    return shape.days[Math.floor(index / slots.length)]! * MS_PER_DAY + slots.at(index % slots.length);
+    return this.buildCalendarNumericQueryPlan(
+      'monthly',
+      maximumCount,
+      4_800 / gcd(interval, 4_800),
+      patternForPeriod,
+      baseDayForPeriod,
+    );
   }
 
   /**
@@ -2887,13 +3364,18 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (this.tzid === 'UTC') {
         offset = 0;
       } else {
-        // A wall time's possible instants are less than one day away. Check the
-        // padded span once for dense periods. Small lists are cheaper to resolve directly.
-        const from = first - MS_PER_DAY;
-        const to = last + MS_PER_DAY;
-        if (isSafeTemporalEpochMilliseconds(from) && isSafeTemporalEpochMilliseconds(to)) {
-          const resolver = this.getZoneResolver();
-          if (resolver.nextTransitionAfter(from, to) === undefined) offset = resolver.offsetMsAt(from);
+        const constOffset = this.getZoneResolver().wallSpanConstantOffsetMs(first, last);
+        if (!Number.isNaN(constOffset)) {
+          offset = constOffset;
+        } else {
+          // A wall time's possible instants are less than one day away. Check the
+          // padded span once for dense periods. Small lists are cheaper to resolve directly.
+          const from = first - MS_PER_DAY;
+          const to = last + MS_PER_DAY;
+          if (isSafeTemporalEpochMilliseconds(from) && isSafeTemporalEpochMilliseconds(to)) {
+            const resolver = this.getZoneResolver();
+            if (resolver.nextTransitionAfter(from, to) === undefined) offset = resolver.offsetMsAt(from);
+          }
         }
       }
       if (offset !== undefined) {
@@ -2923,30 +3405,31 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   /**
-   * Rank/select over MONTHLY or YEARLY periods. A cached plan holds the first
-   * period's day list, a skip offset into it, per-period counts over at most
-   * one calendar cycle and the last selected period's day list, never a
-   * period's candidates.
+   * Rank/select over MONTHLY or YEARLY periods using the cached 28-state /
+   * 14-state Gregorian patterns. Holds only per-period prefix counts over at
+   * most one calendar cycle, never materializing a period's candidates.
    */
   private buildCalendarNumericQueryPlan(
     kind: 'monthly' | 'yearly',
     maximumCount: number,
     cyclePeriods: number,
-    daysForPeriod: (periodIndex: number) => number[] | null,
+    patternForPeriod: (periodIndex: number) => GregorianPeriodPattern | null,
+    baseDayForPeriod: (periodIndex: number) => number,
     limitCandidateEvaluations = false,
   ): NumericQueryPlan | null {
     const timeSlotOffsets = this.timeSlots!;
+    const slotCount = timeSlotOffsets.length;
+    const resolver = this.tzid === 'UTC' ? undefined : this.getZoneResolver();
 
-    // One period's day list: consecutive selects mostly fall in the same period.
-    let lastPeriod: {periodIndex: number; shape: NumericPeriodShape} | undefined;
-    const shapeOfPeriod = (periodIndex: number): NumericPeriodShape | null => {
-      if (lastPeriod?.periodIndex === periodIndex) return lastPeriod.shape;
-      const shape = this.numericPeriodShape(daysForPeriod(periodIndex));
-      if (shape) lastPeriod = {periodIndex, shape};
-      return shape;
+    const wallOf = (baseDay: number, pattern: GregorianPeriodPattern, occurrence: number): number => {
+      const slotIndex = pattern.selected ? pattern.selected[occurrence]! : occurrence;
+      return (
+        (baseDay + pattern.dayOffsets[Math.floor(slotIndex / slotCount)]!) * MS_PER_DAY +
+        timeSlotOffsets.at(slotIndex % slotCount)
+      );
     };
 
-    const first = shapeOfPeriod(0);
+    const first = patternForPeriod(0);
     if (!first) return null;
     // The first period alone can exceed the budget below; decide that before resolving its candidates.
     if (
@@ -2955,9 +3438,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     ) {
       return null;
     }
-    const firstSkip = this.numericFirstPeriodSkip(first.count, (occurrence) =>
-      this.numericPeriodWall(first, occurrence),
-    );
+    const firstBaseDay = baseDayForPeriod(0);
+    const firstSkip = this.numericFirstPeriodSkip(first.count, (occurrence) => wallOf(firstBaseDay, first, occurrence));
     if (firstSkip === null) return null;
     const firstCount = first.count - firstSkip;
 
@@ -2966,21 +3448,21 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const cyclePrefixEvaluations = [0];
     for (
       let periodOffset = 0;
-      periodOffset < cyclePeriods && cyclePrefixCounts.at(-1)! < requiredCycleOccurrences;
+      periodOffset < cyclePeriods && cyclePrefixCounts[periodOffset]! < requiredCycleOccurrences;
       periodOffset++
     ) {
-      const shape = shapeOfPeriod(1 + periodOffset);
-      if (!shape) return null;
-      cyclePrefixCounts.push(cyclePrefixCounts[periodOffset]! + shape.count);
+      const pattern = patternForPeriod(1 + periodOffset);
+      if (!pattern) return null;
+      cyclePrefixCounts.push(cyclePrefixCounts[periodOffset]! + pattern.count);
       if (limitCandidateEvaluations) {
         cyclePrefixEvaluations.push(
-          cyclePrefixEvaluations[periodOffset]! + this.yearlyCandidateEvaluationCount(shape.candidates),
+          cyclePrefixEvaluations[periodOffset]! + this.yearlyCandidateEvaluationCount(pattern.candidates),
         );
       }
     }
     const precomputedPeriods = cyclePrefixCounts.length - 1;
     const completedCycle = precomputedPeriods === cyclePeriods;
-    const occurrencesPerPrecomputedSpan = cyclePrefixCounts.at(-1)!;
+    const occurrencesPerPrecomputedSpan = cyclePrefixCounts[precomputedPeriods]!;
     if (occurrencesPerPrecomputedSpan === 0 && firstCount < maximumCount) return null;
 
     if (limitCandidateEvaluations) {
@@ -2989,34 +3471,70 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (completedCycle && requiredCycleOccurrences > 0) {
         const fullCycles = Math.floor(requiredCycleOccurrences / occurrencesPerPrecomputedSpan);
         const remainder = requiredCycleOccurrences % occurrencesPerPrecomputedSpan;
-        candidateEvaluations += fullCycles * cyclePrefixEvaluations.at(-1)!;
+        candidateEvaluations += fullCycles * cyclePrefixEvaluations[precomputedPeriods]!;
         if (remainder > 0) {
           let period = 1;
           while (cyclePrefixCounts[period]! < remainder) period += 1;
           candidateEvaluations += cyclePrefixEvaluations[period]!;
         }
       } else {
-        candidateEvaluations += cyclePrefixEvaluations.at(-1)!;
+        candidateEvaluations += cyclePrefixEvaluations[precomputedPeriods]!;
       }
       if (candidateEvaluations > this.maxCandidateEvaluations) return null;
     }
 
+    const epochAt = (index: number): number => {
+      if (index < firstCount) {
+        return this.resolveNumericWallMsFast(wallOf(firstBaseDay, first, firstSkip + index), resolver);
+      }
+      if (occurrencesPerPrecomputedSpan === 0) return Number.NaN;
+      const remainingIndex = index - firstCount;
+      const cycleIndex = completedCycle ? Math.floor(remainingIndex / occurrencesPerPrecomputedSpan) : 0;
+      const indexWithinCycle = completedCycle
+        ? remainingIndex - cycleIndex * occurrencesPerPrecomputedSpan
+        : remainingIndex;
+      if (indexWithinCycle >= occurrencesPerPrecomputedSpan) return Number.NaN;
+
+      let low = 1;
+      let high = precomputedPeriods;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (cyclePrefixCounts[middle]! > indexWithinCycle) high = middle;
+        else low = middle + 1;
+      }
+
+      const periodOffset = low - 1;
+      const periodIndex = 1 + cycleIndex * cyclePeriods + periodOffset;
+      if (!Number.isSafeInteger(periodIndex)) return Number.NaN;
+      const pattern = patternForPeriod(periodIndex);
+      if (!pattern) return Number.NaN;
+      const occurrenceWithinPeriod = indexWithinCycle - cyclePrefixCounts[periodOffset]!;
+      if (occurrenceWithinPeriod >= pattern.count) return Number.NaN;
+      return this.resolveNumericWallMsFast(
+        wallOf(baseDayForPeriod(periodIndex), pattern, occurrenceWithinPeriod),
+        resolver,
+      );
+    };
+
     const select = (index: number): NumericCandidate | null => {
       let periodIndex = 0;
-      let shape = first;
+      let pattern = first;
+      let baseDay = firstBaseDay;
       let occurrenceWithinPeriod = firstSkip + index;
       if (index >= firstCount) {
         if (occurrencesPerPrecomputedSpan === 0) return null;
 
         const remainingIndex = index - firstCount;
         const cycleIndex = completedCycle ? Math.floor(remainingIndex / occurrencesPerPrecomputedSpan) : 0;
-        const indexWithinCycle = completedCycle ? remainingIndex % occurrencesPerPrecomputedSpan : remainingIndex;
+        const indexWithinCycle = completedCycle
+          ? remainingIndex - cycleIndex * occurrencesPerPrecomputedSpan
+          : remainingIndex;
         if (indexWithinCycle >= occurrencesPerPrecomputedSpan) return null;
 
         let low = 1;
-        let high = cyclePrefixCounts.length - 1;
+        let high = precomputedPeriods;
         while (low < high) {
-          const middle = low + Math.floor((high - low) / 2);
+          const middle = (low + high) >>> 1;
           if (cyclePrefixCounts[middle]! > indexWithinCycle) high = middle;
           else low = middle + 1;
         }
@@ -3024,20 +3542,22 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         const periodOffset = low - 1;
         periodIndex = 1 + cycleIndex * cyclePeriods + periodOffset;
         if (!Number.isSafeInteger(periodIndex)) return null;
-        const periodShape = shapeOfPeriod(periodIndex);
-        if (!periodShape) return null;
-        shape = periodShape;
+        const periodPattern = patternForPeriod(periodIndex);
+        if (!periodPattern) return null;
+        pattern = periodPattern;
+        baseDay = baseDayForPeriod(periodIndex);
         occurrenceWithinPeriod = indexWithinCycle - cyclePrefixCounts[periodOffset]!;
-        if (occurrenceWithinPeriod >= shape.count) return null;
+        if (occurrenceWithinPeriod >= pattern.count) return null;
       }
-      const epochMilliseconds = this.resolveNumericWallMilliseconds(
-        this.numericPeriodWall(shape, occurrenceWithinPeriod),
+      const epochMilliseconds = this.resolveNumericWallMsFast(
+        wallOf(baseDay, pattern, occurrenceWithinPeriod),
+        resolver,
       );
-      if (epochMilliseconds === null) return null;
+      if (Number.isNaN(epochMilliseconds)) return null;
       return {epochMilliseconds, periodIndex, occurrenceIndex: index};
     };
 
-    const plan = this.createNumericQueryPlan(kind, maximumCount, select);
+    const plan = this.createNumericQueryPlan(kind, maximumCount, select, undefined, epochAt);
     const last = plan?.select(maximumCount - 1);
     if (last && this.numericQueryGapHazard(timeSlotOffsets, last.epochMilliseconds)) {
       return null;
@@ -3133,20 +3653,35 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     const startYear = this.originalDtstart.year;
-    // The epoch days of generateYearlyOccurrenceEpochsUtc(), without its time slots.
-    const daysForPeriod = (periodIndex: number): number[] | null => {
+    const patternForPeriod = (periodIndex: number): GregorianPeriodPattern | null => {
       const yearDelta = periodIndex * interval;
       const year = startYear + yearDelta;
       if (!Number.isSafeInteger(yearDelta) || !Number.isSafeInteger(year)) return null;
-      const days = this.generateYearlyOccurrenceDaysUtc(year);
-      return days.every((day) => isSafeTemporalEpochMilliseconds(day * MS_PER_DAY)) ? days : [];
+      const nearBoundary = year <= -271_820 || year >= 275_759;
+      const pattern = this.getGregorianYearlyPattern(year, nearBoundary);
+      if (pattern.count === 0) return pattern;
+      if (nearBoundary) {
+        const jan1 = gregorianEpochDay(year, 1, 1);
+        const firstDay = jan1 + pattern.dayOffsets[0]!;
+        const lastDay = jan1 + pattern.dayOffsets[pattern.dayOffsets.length - 1]!;
+        if (
+          !isSafeTemporalEpochMilliseconds(firstDay * MS_PER_DAY) ||
+          !isSafeTemporalEpochMilliseconds(lastDay * MS_PER_DAY)
+        ) {
+          return EMPTY_PERIOD_PATTERN;
+        }
+      }
+      return pattern;
     };
+    const baseDayForPeriod = (periodIndex: number): number =>
+      gregorianEpochDay(startYear + periodIndex * interval, 1, 1);
 
     return this.buildCalendarNumericQueryPlan(
       'yearly',
       maximumCount,
       400 / gcd(interval, 400),
-      daysForPeriod,
+      patternForPeriod,
+      baseDayForPeriod,
       hasDateExpansion,
     );
   }
@@ -3260,7 +3795,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       const unit = freq === 'HOURLY' ? MS_PER_HOUR : freq === 'MINUTELY' ? MS_PER_MINUTE : MS_PER_SECOND;
       const stepMilliseconds = unit * interval;
       if (!Number.isSafeInteger(stepMilliseconds)) return null;
-      return {stepMilliseconds, candidatesPerPeriod: 1, periodOfWall: () => 0, wallsForPeriod: () => null};
+      return {stepMilliseconds, candidatesPerPeriod: 1, periodOfWall: () => 0};
     }
 
     const startWallMilliseconds =
@@ -3270,7 +3805,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
     switch (freq) {
       case 'DAILY': {
-        if (hasCalendarFilters || this.hasOrdinalByDay || !slots?.length) return null;
+        if (byYearDay || byWeekNo || this.hasOrdinalByDay || !slots?.length) return null;
+        if (byMonth?.some((value) => typeof value !== 'number')) return null;
         const allowedDays = this.simpleByDayIsoDays;
         if (
           allowedDays?.length &&
@@ -3278,16 +3814,43 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         ) {
           return null;
         }
-        const allowedDayMask = weekdayMask(allowedDays);
+        const allowedDayMask = this.simpleByDayMask;
+        const monthMaskVal = this.numericByMonthMask;
+        const hasMonthOrMonthDay = Boolean(monthMaskVal !== 0 || byMonthDay?.length);
+        const daySelected = bySetPos?.length ? selectedPeriodIndices(slots.length, bySetPos) : undefined;
+        const singleDayPattern: GregorianPeriodPattern = {
+          dayOffsets: [0],
+          candidates: slots.length,
+          count: daySelected ? daySelected.length : slots.length,
+          selected: daySelected,
+        };
         return {
-          candidatesPerPeriod: slots.length,
+          candidatesPerPeriod: bySetPos?.length ? 2 * slots.length : slots.length,
           periodOfWall: (wall) => Math.floor((Math.floor(wall / MS_PER_DAY) - startEpochDay) / interval),
-          wallsForPeriod: (period) => {
+          patternForPeriod: (period) => {
             const epochDay = startEpochDay + period * interval;
             if (!Number.isSafeInteger(epochDay)) return null;
-            if (!includesIsoWeekday(allowedDayMask, isoDayOfWeekOfEpochDay(epochDay))) return [];
-            return slots.wallsForDays(0, [epochDay]);
+            if (allowedDayMask !== 0 && (allowedDayMask & (1 << (isoDayOfWeekOfEpochDay(epochDay) - 1))) === 0) {
+              return EMPTY_PERIOD_PATTERN;
+            }
+            if (hasMonthOrMonthDay) {
+              const civil = gregorianCivilOfEpochDay(epochDay);
+              if (monthMaskVal !== 0 && (monthMaskVal & (1 << civil.month)) === 0) return EMPTY_PERIOD_PATTERN;
+              if (byMonthDay && !matchesNumericList(civil.day, byMonthDay, civil.daysInMonth)) {
+                return EMPTY_PERIOD_PATTERN;
+              }
+            }
+            return singleDayPattern;
           },
+          baseDayForPeriod: (period) => startEpochDay + period * interval,
+          rankedPeriodWallSpan: bySetPos?.length
+            ? (period) => {
+                const epochDay = startEpochDay + period * interval;
+                if (!Number.isSafeInteger(epochDay)) return null;
+                const startMs = epochDay * MS_PER_DAY;
+                return [startMs, startMs + MS_PER_DAY];
+              }
+            : undefined,
         };
       }
       case 'WEEKLY': {
@@ -3299,43 +3862,58 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         if (dayOffsets.length === 0) return null;
         const firstWeekStartDay = startEpochDay - ((startDayOfWeek - wkstDay + 7) % 7);
         const periodDays = 7 * interval;
+        const weeklyPattern: GregorianPeriodPattern = {
+          dayOffsets,
+          candidates: dayOffsets.length * slots.length,
+          count: dayOffsets.length * slots.length,
+        };
         return {
           candidatesPerPeriod: dayOffsets.length * slots.length,
           periodOfWall: (wall) => Math.floor((Math.floor(wall / MS_PER_DAY) - firstWeekStartDay) / periodDays),
-          wallsForPeriod: (period) => {
+          patternForPeriod: (period) => {
             const weekStartDay = firstWeekStartDay + period * periodDays;
             if (!Number.isSafeInteger(weekStartDay)) return null;
-            return slots.wallsForDays(weekStartDay, dayOffsets);
+            return weeklyPattern;
           },
+          baseDayForPeriod: (period) => firstWeekStartDay + period * periodDays,
         };
       }
       case 'MONTHLY': {
         if (byYearDay || byWeekNo || !slots?.length) return null;
         if (byMonth?.some((value) => typeof value !== 'number')) return null;
         const startMonthIndex = this.originalDtstart.year * 12 + (this.originalDtstart.month - 1);
-        const monthOf = (period: number): {year: number; month: number} | null => {
-          const monthIndex = startMonthIndex + period * interval;
-          if (!Number.isSafeInteger(monthIndex)) return null;
-          const yearMonth = this.monthIndexToYearMonth(monthIndex);
-          const monthStartMs = gregorianEpochDay(yearMonth.year, yearMonth.month, 1) * MS_PER_DAY;
-          return isSafeTemporalEpochMilliseconds(monthStartMs) ? yearMonth : null;
-        };
         return {
           candidatesPerPeriod: 2 * 31 * slots.length,
           periodOfWall: (wall) => {
             const {year, month} = gregorianYearMonthOfEpochDay(Math.floor(wall / MS_PER_DAY));
             return Math.floor((year * 12 + month - 1 - startMonthIndex) / interval);
           },
-          wallsForPeriod: (period) => {
-            const yearMonth = monthOf(period);
-            return yearMonth && this.generateMonthlyOccurrenceEpochsUtc(yearMonth.year, yearMonth.month);
+          patternForPeriod: (period) => {
+            const monthIndex = startMonthIndex + period * interval;
+            if (!Number.isSafeInteger(monthIndex)) return null;
+            const year = Math.floor(monthIndex / 12);
+            const month = monthIndex - year * 12 + 1;
+            if (year <= -271_820 || year >= 275_759) {
+              const monthStartMs = gregorianEpochDay(year, month, 1) * MS_PER_DAY;
+              if (!isSafeTemporalEpochMilliseconds(monthStartMs)) return null;
+            }
+            return this.getGregorianMonthlyPattern(year, month);
+          },
+          baseDayForPeriod: (period) => {
+            const monthIndex = startMonthIndex + period * interval;
+            const year = Math.floor(monthIndex / 12);
+            const month = monthIndex - year * 12 + 1;
+            return gregorianEpochDay(year, month, 1);
           },
           rankedPeriodWallSpan: bySetPos
             ? (period) => {
-                const yearMonth = monthOf(period);
-                if (!yearMonth) return null;
-                const monthStartMs = gregorianEpochDay(yearMonth.year, yearMonth.month, 1) * MS_PER_DAY;
-                const days = this.daysInGregorianMonth(yearMonth.year, yearMonth.month);
+                const monthIndex = startMonthIndex + period * interval;
+                if (!Number.isSafeInteger(monthIndex)) return null;
+                const year = Math.floor(monthIndex / 12);
+                const month = monthIndex - year * 12 + 1;
+                const monthStartMs = gregorianEpochDay(year, month, 1) * MS_PER_DAY;
+                if (!isSafeTemporalEpochMilliseconds(monthStartMs)) return null;
+                const days = this.daysInGregorianMonth(year, month);
                 return [monthStartMs, monthStartMs + days * MS_PER_DAY];
               }
             : undefined,
@@ -3364,10 +3942,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           candidatesPerPeriod: 2 * 366 * slots.length,
           periodOfWall: (wall) =>
             Math.floor((gregorianYearMonthOfEpochDay(Math.floor(wall / MS_PER_DAY)).year - startYear) / interval),
-          wallsForPeriod: (period) => {
+          patternForPeriod: (period) => {
             const year = yearOf(period);
-            return year === null ? null : this.generateYearlyOccurrenceEpochsUtc(year);
+            return year === null ? null : this.getGregorianYearlyPattern(year);
           },
+          baseDayForPeriod: (period) => gregorianEpochDay(startYear + period * interval, 1, 1),
           rankedPeriodWallSpan: bySetPos
             ? (period) => {
                 const year = yearOf(period);
@@ -3423,57 +4002,71 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private allUtcFastPath(
     iterator?: InternalRRuleTemporalIterator,
     queryLowerBound?: Temporal.ZonedDateTime,
+    skipEmitBelowMs?: number,
   ): Temporal.ZonedDateTime[] | null {
-    if (this.canUseUtcLinearFastPath(iterator)) {
+    if (this.canUseUtcLinearFastPath()) {
       switch (this.opts.freq) {
         case 'DAILY':
           return this.opts.byHour || this.opts.byMinute || this.opts.bySecond
-            ? this._allUtcDailyExpanded(queryLowerBound)
-            : this._allUtcDailySimple();
+            ? this._allUtcDailyExpanded(queryLowerBound, iterator)
+            : this._allUtcDailySimple(iterator);
         case 'HOURLY':
-          return this._allUtcFixedStepSimple(NS_PER_HOUR * BigInt(this.opts.interval!));
+          return this._allUtcFixedStepSimple(NS_PER_HOUR * BigInt(this.opts.interval!), iterator);
         case 'MINUTELY':
-          return this._allUtcFixedStepSimple(NS_PER_MINUTE * BigInt(this.opts.interval!));
+          return this._allUtcFixedStepSimple(NS_PER_MINUTE * BigInt(this.opts.interval!), iterator);
         case 'SECONDLY':
-          return this._allUtcFixedStepSimple(NS_PER_SECOND * BigInt(this.opts.interval!));
+          return this._allUtcFixedStepSimple(NS_PER_SECOND * BigInt(this.opts.interval!), iterator);
       }
     }
 
-    if (this.canUseUtcMonthlyFastPath(iterator)) {
-      return this._allUtcMonthlyByDayOrMonthDay();
+    if (this.canUseUtcMonthlyFastPath()) {
+      return this._allUtcMonthlyByDayOrMonthDay(iterator, queryLowerBound);
     }
 
-    if (this.canUseUtcWeeklyFastPath(iterator)) {
+    if (this.canUseUtcWeeklyFastPath()) {
       return this.opts.byHour || this.opts.byMinute || this.opts.bySecond
-        ? this._allUtcWeeklyExpanded(queryLowerBound)
-        : this._allUtcWeeklySimple();
+        ? this._allUtcWeeklyExpanded(queryLowerBound, iterator)
+        : this._allUtcWeeklySimple(iterator);
+    }
+
+    if (this.canUseUtcCalendarFastPaths() && !this.opts.rscale && this.canUseEpochMillisecondsPrecisionFlag) {
+      return this._allGregorianCalendarFastPath(true, iterator, queryLowerBound, skipEmitBelowMs);
     }
 
     return null;
   }
 
-  private _allUtcFixedStepSimple(stepNanoseconds: bigint): Temporal.ZonedDateTime[] {
+  private _allUtcFixedStepSimple(
+    stepNanoseconds: bigint,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
     let iterationCount = 0;
 
     if (this.canUseUtcEpochMillisecondsPrecision()) {
-      let currentMilliseconds = this.originalDtstart.epochMilliseconds;
+      let currentMilliseconds = this.getOriginalDtstartEpochMs();
       const stepMilliseconds = Number(stepNanoseconds / NS_PER_MILLISECOND);
       const untilMilliseconds = this.opts.until?.epochMilliseconds;
 
       while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
         }
         if (untilMilliseconds !== undefined && currentMilliseconds > untilMilliseconds) {
           break;
         }
 
-        dates.push(this.utcZdtFromEpochMilliseconds(currentMilliseconds));
-        if (this.shouldBreakForCountLimit(dates.length)) {
+        const zdt = this.utcZdtFromEpochMilliseconds(currentMilliseconds);
+        if (iterator && !iterator(zdt, dates.length)) {
+          break;
+        }
+        dates.push(zdt);
+        if (countLimit !== undefined && dates.length >= countLimit) {
           break;
         }
 
@@ -3487,15 +4080,19 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const untilNanoseconds = this.opts.until?.epochNanoseconds;
 
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
       if (untilNanoseconds !== undefined && currentNanoseconds > untilNanoseconds) {
         break;
       }
 
-      dates.push(this.utcZdtFromEpochNanoseconds(currentNanoseconds));
-      if (this.shouldBreakForCountLimit(dates.length)) {
+      const zdt = this.utcZdtFromEpochNanoseconds(currentNanoseconds);
+      if (iterator && !iterator(zdt, dates.length)) {
+        break;
+      }
+      dates.push(zdt);
+      if (countLimit !== undefined && dates.length >= countLimit) {
         break;
       }
 
@@ -3505,19 +4102,24 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return dates;
   }
 
-  private _allUtcDailySimple(): Temporal.ZonedDateTime[] {
+  private _allUtcDailySimple(iterator?: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
     const stepDays = this.opts.interval!;
     const allowedDays = this.simpleByDayIsoDays;
+    const allowedMask = this.simpleByDayMask;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const budgetLimit = this.maxCandidateEvaluations + (dates.length > 0 ? 1 : 0);
     let iterationCount = 0;
+
     if (this.canUseUtcEpochMillisecondsPrecision()) {
       const stepMilliseconds = stepDays * MS_PER_DAY;
       const untilMilliseconds = this.opts.until?.epochMilliseconds;
-      let currentMilliseconds = this.originalDtstart.epochMilliseconds;
+      let currentMilliseconds = this.getOriginalDtstartEpochMs();
       let currentDayOfWeek = this.originalDtstart.dayOfWeek;
 
       if (allowedDays?.length) {
@@ -3530,17 +4132,24 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       }
 
       while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
         }
         if (untilMilliseconds !== undefined && currentMilliseconds > untilMilliseconds) {
           break;
         }
 
-        if (!allowedDays || allowedDays.includes(currentDayOfWeek)) {
-          dates.push(this.utcZdtFromEpochMilliseconds(currentMilliseconds));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
+        if (allowedMask === 0 || (allowedMask & (1 << (currentDayOfWeek - 1))) !== 0) {
+          if (iterator) {
+            if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+            const zdt = this.utcZdtFromEpochMilliseconds(currentMilliseconds);
+            if (!iterator(zdt, dates.length)) break;
+            dates.push(zdt);
+          } else {
+            dates.push(this.utcZdtFromEpochMilliseconds(currentMilliseconds));
+            if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          }
+          if (countLimit !== undefined && dates.length >= countLimit) {
             break;
           }
         }
@@ -3567,17 +4176,24 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
       if (untilNanoseconds !== undefined && currentNanoseconds > untilNanoseconds) {
         break;
       }
 
-      if (!allowedDays || allowedDays.includes(currentDayOfWeek)) {
-        dates.push(this.utcZdtFromEpochNanoseconds(currentNanoseconds));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
+      if (allowedMask === 0 || (allowedMask & (1 << (currentDayOfWeek - 1))) !== 0) {
+        if (iterator) {
+          if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          const zdt = this.utcZdtFromEpochNanoseconds(currentNanoseconds);
+          if (!iterator(zdt, dates.length)) break;
+          dates.push(zdt);
+        } else {
+          dates.push(this.utcZdtFromEpochNanoseconds(currentNanoseconds));
+          if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+        }
+        if (countLimit !== undefined && dates.length >= countLimit) {
           break;
         }
       }
@@ -3589,18 +4205,27 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return dates;
   }
 
-  private _allUtcDailyExpanded(queryLowerBound?: Temporal.ZonedDateTime): Temporal.ZonedDateTime[] {
+  private _allUtcDailyExpanded(
+    queryLowerBound?: Temporal.ZonedDateTime,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
     const timeSlotOffsets = this.timeSlots!;
-    const startMilliseconds = this.originalDtstart.epochMilliseconds;
+    const slotCount = timeSlotOffsets.length;
+    const startMilliseconds = this.getOriginalDtstartEpochMs();
     const firstMilliseconds = this.firstExpandedEpochMs(queryLowerBound);
     const untilMilliseconds = this.opts.until?.epochMilliseconds;
+    const lastEpochDay = untilMilliseconds !== undefined ? Math.floor(untilMilliseconds / MS_PER_DAY) : undefined;
     const stepDays = this.opts.interval!;
     const allowedDays = this.simpleByDayIsoDays;
+    const allowedMask = this.simpleByDayMask;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const budgetLimit = this.maxCandidateEvaluations + (dates.length > 0 ? 1 : 0);
     let epochDay = Math.floor(startMilliseconds / MS_PER_DAY);
     let dayOfWeek = this.originalDtstart.dayOfWeek;
 
@@ -3616,21 +4241,31 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && epochDay > lastEpochDay) {
+        return dates;
+      }
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
 
-      if (!allowedDays || allowedDays.includes(dayOfWeek)) {
+      if (allowedMask === 0 || (allowedMask & (1 << (dayOfWeek - 1))) !== 0) {
         const dayStartMilliseconds = epochDay * MS_PER_DAY;
         const firstSlot = timeSlotOffsets.lowerBound(firstMilliseconds - dayStartMilliseconds);
-        for (let slot = firstSlot; slot < timeSlotOffsets.length; slot++) {
+        for (let slot = firstSlot; slot < slotCount; slot++) {
           const occurrenceMilliseconds = dayStartMilliseconds + timeSlotOffsets.at(slot);
           if (untilMilliseconds !== undefined && occurrenceMilliseconds > untilMilliseconds) {
             return dates;
           }
-          dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
+          if (iterator) {
+            if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+            const zdt = this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds);
+            if (!iterator(zdt, dates.length)) return dates;
+            dates.push(zdt);
+          } else {
+            dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
+            if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          }
+          if (countLimit !== undefined && dates.length >= countLimit) {
             return dates;
           }
         }
@@ -3641,9 +4276,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private _allUtcWeeklySimple(): Temporal.ZonedDateTime[] {
+  private _allUtcWeeklySimple(iterator?: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
@@ -3653,20 +4288,24 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const targetDays = this.opts.byDay ? [...(this.allByDayIsoDays ?? [])] : [start.dayOfWeek];
     const dayOffsets = targetDays.map((day) => (day - wkstDay + 7) % 7).sort((a, b) => a - b);
     const weekStartOffset = (start.dayOfWeek - wkstDay + 7) % 7;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const budgetLimit = this.maxCandidateEvaluations + (dates.length > 0 ? 1 : 0);
     let iterationCount = 0;
 
     if (this.canUseUtcEpochMillisecondsPrecision()) {
-      const startMilliseconds = start.epochMilliseconds;
+      const startMilliseconds = this.getOriginalDtstartEpochMs();
       const untilMilliseconds = this.opts.until?.epochMilliseconds;
       const weekStepMilliseconds = this.opts.interval! * MS_PER_WEEK;
       let weekStartMilliseconds = startMilliseconds - weekStartOffset * MS_PER_DAY;
+      const dayCount = dayOffsets.length;
 
       while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
         }
-        for (const dayOffset of dayOffsets) {
-          const occurrenceMilliseconds = weekStartMilliseconds + dayOffset * MS_PER_DAY;
+        for (let i = 0; i < dayCount; i++) {
+          const occurrenceMilliseconds = weekStartMilliseconds + dayOffsets[i]! * MS_PER_DAY;
 
           if (occurrenceMilliseconds < startMilliseconds) {
             continue;
@@ -3676,9 +4315,16 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
             return dates;
           }
 
-          dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
+          if (iterator) {
+            if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+            const zdt = this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds);
+            if (!iterator(zdt, dates.length)) return dates;
+            dates.push(zdt);
+          } else {
+            dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
+            if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          }
+          if (countLimit !== undefined && dates.length >= countLimit) {
             return dates;
           }
         }
@@ -3693,8 +4339,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     let weekStartNanoseconds = startNanoseconds - BigInt(weekStartOffset) * NS_PER_DAY;
 
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
       for (const dayOffset of dayOffsets) {
         const occurrenceNanoseconds = weekStartNanoseconds + BigInt(dayOffset) * NS_PER_DAY;
@@ -3707,9 +4353,16 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           return dates;
         }
 
-        dates.push(this.utcZdtFromEpochNanoseconds(occurrenceNanoseconds));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
+        if (iterator) {
+          if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          const zdt = this.utcZdtFromEpochNanoseconds(occurrenceNanoseconds);
+          if (!iterator(zdt, dates.length)) return dates;
+          dates.push(zdt);
+        } else {
+          dates.push(this.utcZdtFromEpochNanoseconds(occurrenceNanoseconds));
+          if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+        }
+        if (countLimit !== undefined && dates.length >= countLimit) {
           return dates;
         }
       }
@@ -3718,42 +4371,61 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private _allUtcWeeklyExpanded(queryLowerBound?: Temporal.ZonedDateTime): Temporal.ZonedDateTime[] {
+  private _allUtcWeeklyExpanded(
+    queryLowerBound?: Temporal.ZonedDateTime,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
     const start = this.originalDtstart;
-    const startMilliseconds = start.epochMilliseconds;
+    const startMilliseconds = this.getOriginalDtstartEpochMs();
     const firstMilliseconds = this.firstExpandedEpochMs(queryLowerBound);
     const startEpochDay = Math.floor(startMilliseconds / MS_PER_DAY);
     const untilMilliseconds = this.opts.until?.epochMilliseconds;
+    const lastEpochDay = untilMilliseconds !== undefined ? Math.floor(untilMilliseconds / MS_PER_DAY) : undefined;
     const timeSlotOffsets = this.timeSlots!;
+    const slotCount = timeSlotOffsets.length;
     const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
     const wkstDay = weekdayToIsoDay[wkstToken] ?? 1;
     const targetDays = this.opts.byDay ? [...(this.allByDayIsoDays ?? [])] : [start.dayOfWeek];
     const dayOffsets = targetDays.map((day) => (day - wkstDay + 7) % 7).sort((a, b) => a - b);
+    const dayCount = dayOffsets.length;
     const weekStartOffset = (start.dayOfWeek - wkstDay + 7) % 7;
     const stepDaysPerWeek = this.opts.interval! * 7;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const budgetLimit = this.maxCandidateEvaluations + (dates.length > 0 ? 1 : 0);
 
     let weekStartDay = startEpochDay - weekStartOffset;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && weekStartDay > lastEpochDay) {
+        return dates;
       }
-      for (const dayOffset of dayOffsets) {
-        const dayStartMilliseconds = (weekStartDay + dayOffset) * MS_PER_DAY;
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+      }
+      for (let i = 0; i < dayCount; i++) {
+        const dayStartMilliseconds = (weekStartDay + dayOffsets[i]!) * MS_PER_DAY;
         const firstSlot = timeSlotOffsets.lowerBound(firstMilliseconds - dayStartMilliseconds);
-        for (let slot = firstSlot; slot < timeSlotOffsets.length; slot++) {
+        for (let slot = firstSlot; slot < slotCount; slot++) {
           const occurrenceMilliseconds = dayStartMilliseconds + timeSlotOffsets.at(slot);
           if (untilMilliseconds !== undefined && occurrenceMilliseconds > untilMilliseconds) {
             return dates;
           }
-          dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
+          if (iterator) {
+            if (dates.length + 1 > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+            const zdt = this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds);
+            if (!iterator(zdt, dates.length)) return dates;
+            dates.push(zdt);
+          } else {
+            dates.push(this.utcZdtFromEpochMilliseconds(occurrenceMilliseconds));
+            if (dates.length > budgetLimit) this.assertCandidateBudget(this.maxCandidateEvaluations + 1);
+          }
+          if (countLimit !== undefined && dates.length >= countLimit) {
             return dates;
           }
         }
@@ -3831,8 +4503,300 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     };
   }
 
+  private getGregorianMonthlyPattern(year: number, month: number): GregorianPeriodPattern {
+    if (this.numericByMonthMask !== 0 && (this.numericByMonthMask & (1 << month)) === 0) {
+      return EMPTY_PERIOD_PATTERN;
+    }
+
+    const lastDay = this.daysInGregorianMonth(year, month);
+    const slots = this.timeSlots!;
+    if (!this.opts.byDay && !this.opts.byMonthDay) {
+      const day = this.originalDtstart.day;
+      if (day > lastDay) return EMPTY_PERIOD_PATTERN;
+      const key = lastDay - 28;
+      const patterns = (this.gregorianPeriodPatterns ??= []);
+      let pattern = patterns[key];
+      if (!pattern) {
+        const dayOffsets = [day - 1];
+        const candidates = slots.length;
+        const positions = this.opts.bySetPos;
+        if (positions?.length) {
+          const selected = selectedPeriodIndices(candidates, positions);
+          pattern = {dayOffsets, candidates, count: selected.length, selected};
+        } else {
+          pattern = {dayOffsets, candidates, count: candidates};
+        }
+        patterns[key] = pattern;
+      }
+      return pattern;
+    }
+
+    // Once BYMONTH admits a month, its length and starting weekday determine
+    // every BYDAY/BYMONTHDAY hit. There are only 4 x 7 such Gregorian months.
+    const firstDayOfWeek = this.opts.byDay ? this.gregorianIsoDayOfWeek(year, month, 1) : 1;
+    const key = (lastDay - 28) * 7 + firstDayOfWeek - 1;
+    const patterns = (this.gregorianPeriodPatterns ??= []);
+    let pattern = patterns[key];
+    if (!pattern) {
+      const days = this.expandedMonthDays(lastDay, firstDayOfWeek);
+      if (days.length === 0) {
+        pattern = EMPTY_PERIOD_PATTERN;
+      } else {
+        const dayOffsets = new Array<number>(days.length);
+        for (let i = 0; i < days.length; i++) dayOffsets[i] = days[i]! - 1;
+        const candidates = dayOffsets.length * slots.length;
+        const positions = this.opts.bySetPos;
+        if (positions?.length) {
+          const selected = selectedPeriodIndices(candidates, positions);
+          pattern = {dayOffsets, candidates, count: selected.length, selected};
+        } else {
+          pattern = {dayOffsets, candidates, count: candidates};
+        }
+      }
+      patterns[key] = pattern;
+    }
+    return pattern;
+  }
+
+  private matchesYearlyByDayInteger(
+    dow: number,
+    dayInMonth: number,
+    daysInMonth: number,
+    dayOfYear: number,
+    daysInYear: number,
+  ): boolean {
+    if (!this.opts.byDay) return true;
+    const tokens = this.parsedByDayTokens;
+    if (!tokens?.length) return false;
+    const useMonth = Boolean(this.opts.byMonth);
+    const position = useMonth ? dayInMonth : dayOfYear;
+    const length = useMonth ? daysInMonth : daysInYear;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (dow !== token.isoDay) continue;
+      if (token.ord === 0) return true;
+      const nth = token.ord > 0 ? Math.ceil(position / 7) : -Math.ceil((length - position + 1) / 7);
+      if (nth === token.ord) return true;
+    }
+    return false;
+  }
+
+  private buildGregorianYearlyDayOffsets(
+    isLeap: boolean,
+    jan1Dow: number,
+    prevYearIsLeap: boolean,
+    nextYearIsLeap: boolean,
+  ): number[] {
+    const daysInYear = isLeap ? 366 : 365;
+    const cum = isLeap ? GREGORIAN_CUMULATIVE_DAYS_LEAP : GREGORIAN_CUMULATIVE_DAYS_COMMON;
+    const {byDay, byMonth, byMonthDay, byYearDay, byWeekNo} = this.opts;
+    const monthMaskVal = this.numericByMonthMask;
+    const limitYearDays = Boolean(byYearDay) && !byWeekNo;
+    const limitWeekDays = Boolean(byWeekNo) && Boolean(byMonthDay || byYearDay);
+
+    const offsets: number[] = [];
+
+    if (byDay && !this.hasOrdinalByDay && !byMonth && !byMonthDay && !byYearDay && !byWeekNo) {
+      // Weekdays repeat across month boundaries. A yearly pattern needs no month tables for this rule.
+      let dow = jan1Dow;
+      for (let day = 0; day < daysInYear; day++) {
+        if (this.allByDayMask & (1 << (dow - 1))) offsets.push(day);
+        dow = dow === 7 ? 1 : dow + 1;
+      }
+      return offsets;
+    }
+
+    if (this.hasOrdinalByDay && !byMonth && !byWeekNo && !limitYearDays) {
+      const dec31Dow = addIsoDays(jan1Dow, daysInYear - 1);
+      const tokens = this.parsedByDayTokens ?? [];
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i]!;
+        if (token.ord === 0) {
+          let offset = (token.isoDay - jan1Dow + 7) % 7;
+          while (offset < daysInYear) {
+            offsets.push(offset);
+            offset += 7;
+          }
+        } else {
+          const offset =
+            token.ord > 0
+              ? ((token.isoDay - jan1Dow + 7) % 7) + 7 * (token.ord - 1)
+              : daysInYear - 1 - ((dec31Dow - token.isoDay + 7) % 7) + 7 * (token.ord + 1);
+          if (offset >= 0 && offset < daysInYear) offsets.push(offset);
+        }
+      }
+      if (byMonthDay?.length) {
+        let write = 0;
+        for (let i = 0; i < offsets.length; i++) {
+          const offset = offsets[i]!;
+          const {day, daysInMonth} = gregorianMonthDayOfYearDay(isLeap, offset + 1);
+          if (matchesNumericList(day, byMonthDay, daysInMonth)) offsets[write++] = offset;
+        }
+        offsets.length = write;
+      }
+    } else if (!byYearDay && !byWeekNo) {
+      const hasDateExpansion = Boolean(byDay || byMonthDay);
+      const months = this.numericByMonths?.length
+        ? [...this.numericByMonths].sort((a, b) => a - b)
+        : hasDateExpansion
+          ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+          : [this.originalDtstart.month];
+      for (let mIdx = 0; mIdx < months.length; mIdx++) {
+        const month = months[mIdx]!;
+        const monthStartOffset = cum[month - 1]!;
+        const lastDay = cum[month]! - monthStartOffset;
+        if (hasDateExpansion) {
+          const firstDow = byDay ? addIsoDays(jan1Dow, monthStartOffset) : 1;
+          const key = (lastDay - 28) * 7 + firstDow - 1;
+          const monthPatterns = (this.gregorianMonthDayPatterns ??= []);
+          const monthDays = (monthPatterns[key] ??= this.expandedMonthDays(lastDay, firstDow));
+          for (let i = 0; i < monthDays.length; i++) {
+            offsets.push(monthStartOffset + monthDays[i]! - 1);
+          }
+        } else {
+          const day = this.originalDtstart.day;
+          if (day <= lastDay) offsets.push(monthStartOffset + day - 1);
+        }
+      }
+    }
+
+    if (byYearDay && !limitWeekDays) {
+      for (let i = 0; i < byYearDay.length; i++) {
+        const d = byYearDay[i]!;
+        const dayNum = d > 0 ? d : daysInYear + d + 1;
+        if (dayNum <= 0 || dayNum > daysInYear) continue;
+        const {month, day, daysInMonth} = gregorianMonthDayOfYearDay(isLeap, dayNum);
+        if (monthMaskVal !== 0 && (monthMaskVal & (1 << month)) === 0) continue;
+        if (limitYearDays) {
+          if (byMonthDay && !matchesNumericList(day, byMonthDay, daysInMonth)) continue;
+          const dow = addIsoDays(jan1Dow, dayNum - 1);
+          if (!this.matchesYearlyByDayInteger(dow, day, daysInMonth, dayNum, daysInYear)) continue;
+        }
+        offsets.push(dayNum - 1);
+      }
+    }
+
+    if (byWeekNo) {
+      const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
+      const wkst = weekdayToIsoDay[wkstToken] ?? 1;
+      const jan4Dow = addIsoDays(jan1Dow, 3);
+      const firstWeekStartOffset = 3 - ((jan4Dow - wkst + 7) % 7);
+      const nextJan4Dow = addIsoDays(jan1Dow, daysInYear + 3);
+      const nextWeekStartOffset = daysInYear + 3 - ((nextJan4Dow - wkst + 7) % 7);
+      const lastWeek = (nextWeekStartOffset - firstWeekStartOffset) / 7;
+      const targetDows = byDay?.length
+        ? (this.allByDayIsoDays ?? [])
+        : limitWeekDays
+          ? [1, 2, 3, 4, 5, 6, 7]
+          : [this.originalDtstart.dayOfWeek];
+      const dayDeltas = targetDows.map((dow) => (dow - wkst + 7) % 7).sort((a, b) => a - b);
+      const prevDaysInYear = prevYearIsLeap ? 366 : 365;
+      const nextDaysInYear = nextYearIsLeap ? 366 : 365;
+
+      for (let wIdx = 0; wIdx < byWeekNo.length; wIdx++) {
+        const weekNo = byWeekNo[wIdx]!;
+        if ((weekNo > 0 && weekNo > lastWeek) || (weekNo < 0 && -weekNo > lastWeek)) continue;
+        const weekIndex = weekNo > 0 ? weekNo - 1 : lastWeek + weekNo;
+        const weekStartOffset = firstWeekStartOffset + weekIndex * 7;
+        for (let dIdx = 0; dIdx < dayDeltas.length; dIdx++) {
+          const offset = weekStartOffset + dayDeltas[dIdx]!;
+          let month: number;
+          let day: number;
+          let daysInMonth: number;
+          let dayOfYear: number;
+          let yearLen: number;
+          if (offset < 0) {
+            month = 12;
+            day = 32 + offset;
+            daysInMonth = 31;
+            dayOfYear = prevDaysInYear + offset + 1;
+            yearLen = prevDaysInYear;
+          } else if (offset >= daysInYear) {
+            month = 1;
+            day = offset - daysInYear + 1;
+            daysInMonth = 31;
+            dayOfYear = day;
+            yearLen = nextDaysInYear;
+          } else {
+            const md = gregorianMonthDayOfYearDay(isLeap, offset + 1);
+            month = md.month;
+            day = md.day;
+            daysInMonth = md.daysInMonth;
+            dayOfYear = offset + 1;
+            yearLen = daysInYear;
+          }
+          if (monthMaskVal !== 0 && (monthMaskVal & (1 << month)) === 0) continue;
+          if (limitWeekDays) {
+            if (byMonthDay && !matchesNumericList(day, byMonthDay, daysInMonth)) continue;
+            if (byYearDay && !matchesNumericList(dayOfYear, byYearDay, yearLen)) continue;
+          }
+          offsets.push(offset);
+        }
+      }
+    }
+
+    if (offsets.length > 1) {
+      offsets.sort((a, b) => a - b);
+      let distinct = 1;
+      for (let i = 1; i < offsets.length; i++) {
+        if (offsets[i] !== offsets[distinct - 1]) offsets[distinct++] = offsets[i]!;
+      }
+      offsets.length = distinct;
+    }
+    return offsets;
+  }
+
+  private getGregorianYearlyPattern(
+    year: number,
+    fullDays = false,
+    scanPatterns?: Array<GregorianPeriodPattern | undefined>,
+  ): GregorianPeriodPattern {
+    const isLeap = this.isGregorianLeapYear(year);
+    const jan1Dow = this.gregorianIsoDayOfWeek(year, 1, 1);
+    // A week spilling into a neighboring year can depend on its length when BYYEARDAY also filters it.
+    const useNeighbors = Boolean(this.opts.byWeekNo && this.opts.byYearDay);
+    const patterns = fullDays || useNeighbors ? undefined : (scanPatterns ?? (this.gregorianPeriodPatterns ??= []));
+    const key = (isLeap ? 7 : 0) + jan1Dow - 1;
+    const cached = patterns?.[key];
+    if (cached) return cached;
+
+    let days = this.buildGregorianYearlyDayOffsets(
+      isLeap,
+      jan1Dow,
+      useNeighbors && this.isGregorianLeapYear(year - 1),
+      useNeighbors && this.isGregorianLeapYear(year + 1),
+    );
+    const slots = this.timeSlots!.length;
+    const candidates = days.length * slots;
+    const positions = this.opts.bySetPos;
+    let pattern = EMPTY_PERIOD_PATTERN;
+    if (candidates && positions?.length) {
+      if (!fullDays) {
+        // Each rank can only select from the prefix or suffix of the candidate list.
+        // Keep complete days so partial-day positions still index the correct time slot.
+        let first = 0;
+        let last = 0;
+        for (const position of positions) {
+          first = Math.max(first, position);
+          last = Math.max(last, -position);
+        }
+        const firstDays = Math.ceil(first / slots);
+        const lastDays = Math.ceil(last / slots);
+        if (firstDays + lastDays < days.length) {
+          days = days.slice(0, firstDays).concat(days.slice(days.length - lastDays));
+        }
+      }
+      const selected = selectedPeriodIndices(days.length * slots, positions);
+      pattern = {dayOffsets: days, candidates, count: selected.length, selected};
+    } else if (candidates) {
+      pattern = {dayOffsets: days, candidates, count: candidates};
+    }
+    if (patterns) patterns[key] = pattern;
+    return pattern;
+  }
+
   private generateMonthlyOccurrenceDaysUtc(year: number, month: number): number[] {
-    if (this.numericByMonths && this.numericByMonths.length > 0 && !this.numericByMonths.includes(month)) {
+    if (this.numericByMonthMask !== 0 && (this.numericByMonthMask & (1 << month)) === 0) {
       return [];
     }
 
@@ -3909,44 +4873,708 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.timeSlots!.wallsForDays(monthStartDay - 1, days, this.opts.bySetPos);
   }
 
-  private _allUtcMonthlyByDayOrMonthDay(): Temporal.ZonedDateTime[] {
+  private _allUtcMonthlyByDayOrMonthDay(
+    iterator?: InternalRRuleTemporalIterator,
+    queryLowerBound?: Temporal.ZonedDateTime,
+  ): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
-    const startMilliseconds = this.originalDtstart.epochMilliseconds;
-    const untilMilliseconds = this.opts.until?.epochMilliseconds;
-    let iterationCount = 0;
-
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
-    const localUntil = this.opts.until?.withTimeZone(this.tzid).withCalendar('iso8601');
-    const lastMonthIndex = localUntil ? localUntil.year * 12 + localUntil.month - 1 : undefined;
+    const startMilliseconds = this.getOriginalDtstartEpochMs();
+    const lowerBoundMs = queryLowerBound
+      ? Math.max(startMilliseconds, queryLowerBound.epochMilliseconds)
+      : startMilliseconds;
+    const untilMilliseconds = this.opts.until?.epochMilliseconds;
+    const lastMonthIndex =
+      untilMilliseconds !== undefined
+        ? (() => {
+            const {year, month} = gregorianYearMonthOfEpochDay(Math.floor(untilMilliseconds / MS_PER_DAY));
+            return year * 12 + month - 1;
+          })()
+        : undefined;
+    const slots = this.timeSlots!;
+    const singleSlotOffset = slots.at(0);
+    const interval = this.opts.interval!;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const maxCandidates = this.maxCandidateEvaluations;
+    const positions = this.opts.bySetPos;
+    let posLimit = 0;
+    let negLimit = 0;
+    if (positions?.length) {
+      for (let i = 0; i < positions.length; i++) {
+        const p = positions[i]!;
+        if (p > 0) posLimit = Math.max(posLimit, p);
+        else negLimit = Math.max(negLimit, -p);
+      }
+    }
+    let evaluated = 0;
+    let iterationCount = 0;
     let monthIndex = this.originalDtstart.year * 12 + (this.originalDtstart.month - 1);
+
     while (true) {
       if (lastMonthIndex !== undefined && monthIndex > lastMonthIndex) return dates;
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
 
-      const {year, month} = this.monthIndexToYearMonth(monthIndex);
-      const occurrenceEpochs = this.generateMonthlyOccurrenceEpochsUtc(year, month);
-
-      for (const epochMilliseconds of occurrenceEpochs) {
-        if (epochMilliseconds < startMilliseconds) {
+      const year = Math.floor(monthIndex / 12);
+      const month = monthIndex - year * 12 + 1;
+      const pattern = this.getGregorianMonthlyPattern(year, month);
+      if (pattern.count > 0) {
+        const monthStartDay = gregorianEpochDay(year, month, 1);
+        const baseWallMs = monthStartDay * MS_PER_DAY + singleSlotOffset;
+        if (!isSafeTemporalEpochMilliseconds(baseWallMs)) {
+          monthIndex += interval;
           continue;
         }
-        if (untilMilliseconds !== undefined && epochMilliseconds > untilMilliseconds) {
-          return dates;
-        }
-
-        dates.push(this.utcZdtFromEpochMilliseconds(epochMilliseconds));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
-          return dates;
+        const dayOffsets = pattern.dayOffsets;
+        if (pattern.selected) {
+          evaluated += Math.min(pattern.candidates, posLimit) + Math.min(pattern.candidates, negLimit);
+          if (evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+          const selected = pattern.selected;
+          for (let i = 0; i < selected.length; i++) {
+            const epochMilliseconds = baseWallMs + dayOffsets[selected[i]!]! * MS_PER_DAY;
+            if (epochMilliseconds < lowerBoundMs) continue;
+            if (untilMilliseconds !== undefined && epochMilliseconds > untilMilliseconds) return dates;
+            const zdt = this.utcZdtFromEpochMilliseconds(epochMilliseconds);
+            if (iterator && !iterator(zdt, dates.length)) return dates;
+            dates.push(zdt);
+            if (countLimit !== undefined && dates.length >= countLimit) return dates;
+          }
+        } else {
+          for (let i = 0; i < dayOffsets.length; i++) {
+            const epochMilliseconds = baseWallMs + dayOffsets[i]! * MS_PER_DAY;
+            if (epochMilliseconds < lowerBoundMs) continue;
+            if (untilMilliseconds !== undefined && epochMilliseconds > untilMilliseconds) return dates;
+            if (iterator) {
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              const zdt = this.utcZdtFromEpochMilliseconds(epochMilliseconds);
+              if (!iterator(zdt, dates.length)) return dates;
+              dates.push(zdt);
+            } else {
+              dates.push(this.utcZdtFromEpochMilliseconds(epochMilliseconds));
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+            }
+            if (countLimit !== undefined && dates.length >= countLimit) return dates;
+          }
         }
       }
 
-      monthIndex += this.opts.interval!;
+      monthIndex += interval;
+    }
+  }
+
+  /**
+   * Unified Gregorian integer period visitor for DAILY, WEEKLY, MONTHLY, and YEARLY.
+   * Returns 1 to continue, 0 when stopped by UNTIL/COUNT/iterator, or -1 to defer
+   * to the general Temporal engine (e.g. out-of-range dates or anomalous sub-day order inversion).
+   */
+  private visitGregorianPeriod(
+    baseEpochDay: number,
+    dayOffsets: readonly number[],
+    selectedOverride: readonly number[] | undefined,
+    slots: TimeSlots,
+    isUtc: boolean,
+    resolver: ZoneOffsetResolver | undefined,
+    lowerBoundMs: number,
+    untilMs: number | undefined,
+    countLimit: number | undefined,
+    maxCandidates: number,
+    posLimit: number,
+    negLimit: number,
+    posSet: Set<number> | undefined,
+    negSet: Set<number> | undefined,
+    state: {evaluated: number; maximumWork: number; emitted: number; skipEmitBelowMs?: number},
+    dates: Temporal.ZonedDateTime[],
+    iterator: InternalRRuleTemporalIterator | undefined,
+    untrimmedCandidates?: number,
+  ): 1 | 0 | -1 {
+    const dayCount = dayOffsets.length;
+    if (dayCount === 0) return 1;
+    const slotCount = slots.length;
+    const size = dayCount * slotCount;
+    if (!isUtc && slotCount > 1) {
+      // The checked visitor resolves a whole transition day's slots before delivery,
+      // once for each rank direction. Defer before its work could reach the limit.
+      state.maximumWork += (untrimmedCandidates ?? size) * (posLimit && negLimit ? 2 : 1);
+      if (state.maximumWork > maxCandidates) return -1;
+    }
+    const skipBelowMs = state.skipEmitBelowMs;
+
+    const firstWallMs = (baseEpochDay + dayOffsets[0]!) * MS_PER_DAY + slots.at(0);
+    const lastWallMs = (baseEpochDay + dayOffsets[dayCount - 1]!) * MS_PER_DAY + slots.at(slotCount - 1);
+    if (!isSafeTemporalEpochMilliseconds(firstWallMs) || !isSafeTemporalEpochMilliseconds(lastWallMs)) {
+      return -1;
+    }
+
+    const constOffset = isUtc ? 0 : resolver!.wallSpanConstantOffsetMs(firstWallMs, lastWallMs);
+    const hasSetPos = posLimit > 0 || negLimit > 0;
+
+    if (!hasSetPos) {
+      if (!Number.isNaN(constOffset)) {
+        if (lastWallMs - constOffset < lowerBoundMs) return 1;
+        if (untilMs !== undefined && firstWallMs - constOffset > untilMs) return 0;
+
+        const lowerBoundWall = lowerBoundMs + constOffset;
+        let startDayIdx = 0;
+        let startSlotIdx = 0;
+        if (firstWallMs < lowerBoundWall) {
+          const lastSlotOffset = slots.at(slotCount - 1);
+          let lo = 0;
+          let hi = dayCount;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if ((baseEpochDay + dayOffsets[mid]!) * MS_PER_DAY + lastSlotOffset < lowerBoundWall) lo = mid + 1;
+            else hi = mid;
+          }
+          startDayIdx = lo;
+          if (startDayIdx >= dayCount) return 1;
+          startSlotIdx = slots.lowerBound(lowerBoundWall - (baseEpochDay + dayOffsets[startDayIdx]!) * MS_PER_DAY);
+        }
+
+        // Fast whole-period skip when searching for first occurrence >= skipBelowMs.
+        if (
+          skipBelowMs !== undefined &&
+          lastWallMs - constOffset < skipBelowMs &&
+          (untilMs === undefined || lastWallMs - constOffset <= untilMs)
+        ) {
+          const skipped = (dayCount - startDayIdx) * slotCount - startSlotIdx;
+          if (countLimit !== undefined && state.emitted + skipped >= countLimit) {
+            state.evaluated += countLimit - state.emitted;
+            if (state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+            state.emitted = countLimit;
+            return 0;
+          }
+          state.evaluated += skipped;
+          if (state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+          state.emitted += skipped;
+          return 1;
+        }
+
+        for (let d = startDayIdx; d < dayCount; d++) {
+          const dayBaseMs = (baseEpochDay + dayOffsets[d]!) * MS_PER_DAY - constOffset;
+          const s0 = d === startDayIdx ? startSlotIdx : 0;
+          for (let s = s0; s < slotCount; s++) {
+            const epochMs = dayBaseMs + slots.at(s);
+            if (untilMs !== undefined && epochMs > untilMs) return 0;
+            if (skipBelowMs !== undefined && epochMs < skipBelowMs) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              state.emitted++;
+              if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+              continue;
+            }
+            if (iterator) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              const zdt = isUtc ? this.utcZdtFromEpochMilliseconds(epochMs) : this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, state.emitted)) return 0;
+              dates.push(zdt);
+              state.emitted++;
+            } else {
+              dates.push(isUtc ? this.utcZdtFromEpochMilliseconds(epochMs) : this.zdtFromEpochMs(epochMs));
+              state.emitted++;
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+            }
+            if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+          }
+        }
+        return 1;
+      }
+
+      // Period straddles at least one DST transition.
+      if (lastWallMs + 18 * MS_PER_HOUR < lowerBoundMs) return 1;
+      if (untilMs !== undefined && firstWallMs - 18 * MS_PER_HOUR > untilMs) return 0;
+      const firstSlotOffset = slots.at(0);
+      const lastSlotOffset = slots.at(slotCount - 1);
+
+      for (let d = 0; d < dayCount; d++) {
+        const dayMidnightWall = (baseEpochDay + dayOffsets[d]!) * MS_PER_DAY;
+        if (dayMidnightWall + lastSlotOffset + 18 * MS_PER_HOUR < lowerBoundMs) continue;
+        if (untilMs !== undefined && dayMidnightWall + firstSlotOffset - 18 * MS_PER_HOUR > untilMs) return 0;
+
+        const dayOffset = resolver!.wallSpanConstantOffsetMs(
+          dayMidnightWall + firstSlotOffset,
+          dayMidnightWall + lastSlotOffset,
+        );
+        if (!Number.isNaN(dayOffset)) {
+          const dayBaseMs = dayMidnightWall - dayOffset;
+          if (dayBaseMs + lastSlotOffset < lowerBoundMs) continue;
+          const s0 = dayBaseMs + firstSlotOffset < lowerBoundMs ? slots.lowerBound(lowerBoundMs - dayBaseMs) : 0;
+          for (let s = s0; s < slotCount; s++) {
+            const epochMs = dayBaseMs + slots.at(s);
+            if (untilMs !== undefined && epochMs > untilMs) return 0;
+            if (skipBelowMs !== undefined && epochMs < skipBelowMs) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              state.emitted++;
+              if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+              continue;
+            }
+            if (iterator) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              const zdt = this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, state.emitted)) return 0;
+              dates.push(zdt);
+              state.emitted++;
+            } else {
+              dates.push(this.zdtFromEpochMs(epochMs));
+              state.emitted++;
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+            }
+            if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+          }
+        } else {
+          let prevEpochMs = -Infinity;
+          for (let s = 0; s < slotCount; s++) {
+            const wallMs = dayMidnightWall + slots.at(s);
+            const epochMs = resolver!.resolveWallEpochMs(wallMs);
+            if (Number.isNaN(epochMs)) {
+              // Omitted DST-gap slot; charge candidate budget if within lower bound window.
+              if (wallMs + 18 * MS_PER_HOUR >= lowerBoundMs) {
+                if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              }
+              continue;
+            }
+            if (epochMs < prevEpochMs) return -1;
+            prevEpochMs = epochMs;
+            if (epochMs < lowerBoundMs) continue;
+            if (untilMs !== undefined && epochMs > untilMs) return 0;
+            if (skipBelowMs !== undefined && epochMs < skipBelowMs) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              state.emitted++;
+              if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+              continue;
+            }
+            if (iterator) {
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+              const zdt = this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, state.emitted)) return 0;
+              dates.push(zdt);
+              state.emitted++;
+            } else {
+              dates.push(this.zdtFromEpochMs(epochMs));
+              state.emitted++;
+              if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+            }
+            if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+          }
+        }
+      }
+      return 1;
+    }
+
+    // BYSETPOS branch: check whether any DST gap can omit a slot before ranking.
+    const mayHitGap =
+      !isUtc &&
+      Number.isNaN(constOffset) &&
+      resolver!.timeOfDayMayHitGap(slots, firstWallMs - MS_PER_DAY, lastWallMs + MS_PER_DAY);
+
+    if (!mayHitGap) {
+      state.evaluated += Math.min(size, posLimit) + Math.min(size, negLimit);
+      if (state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+      const selected = selectedOverride ?? selectedPeriodIndices(size, this.opts.bySetPos!);
+      for (let i = 0; i < selected.length; i++) {
+        const idx = selected[i]!;
+        const wallMs =
+          (baseEpochDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = Number.isNaN(constOffset) ? resolver!.resolveWallEpochMs(wallMs) : wallMs - constOffset;
+        if (Number.isNaN(epochMs)) return -1;
+        if (epochMs < lowerBoundMs) continue;
+        if (untilMs !== undefined && epochMs > untilMs) return 0;
+        if (skipBelowMs !== undefined && epochMs < skipBelowMs) {
+          state.emitted++;
+          if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+          continue;
+        }
+        const zdt = isUtc ? this.utcZdtFromEpochMilliseconds(epochMs) : this.zdtFromEpochMs(epochMs);
+        if (iterator && !iterator(zdt, state.emitted)) return 0;
+        dates.push(zdt);
+        state.emitted++;
+        if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+      }
+      return 1;
+    }
+
+    // Period with BYSETPOS that actually hits a DST gap: bounded forward/reverse
+    // rank passes omitting nonexistent wall times before ranking.
+    const picked: number[] = [];
+    if (posLimit > 0) {
+      let rank = 0;
+      let prevEpochMs = -Infinity;
+      for (let idx = 0; idx < size && rank < posLimit; idx++) {
+        if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+        const wallMs =
+          (baseEpochDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = resolver!.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs)) continue;
+        if (epochMs < prevEpochMs) return -1;
+        prevEpochMs = epochMs;
+        rank++;
+        if (posSet!.has(rank)) picked.push(epochMs);
+      }
+    }
+    if (negLimit > 0) {
+      let rank = 0;
+      let nextEpochMs = Infinity;
+      for (let idx = size - 1; idx >= 0 && rank < negLimit; idx--) {
+        if (++state.evaluated > maxCandidates) this.assertCandidateBudget(state.evaluated);
+        const wallMs =
+          (baseEpochDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = resolver!.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs)) continue;
+        if (epochMs > nextEpochMs) return -1;
+        nextEpochMs = epochMs;
+        rank++;
+        if (negSet!.has(rank)) picked.push(epochMs);
+      }
+    }
+    if (picked.length > 1) {
+      picked.sort((a, b) => a - b);
+      let distinct = 1;
+      for (let i = 1; i < picked.length; i++) {
+        if (picked[i] !== picked[distinct - 1]) picked[distinct++] = picked[i]!;
+      }
+      picked.length = distinct;
+    }
+    for (let i = 0; i < picked.length; i++) {
+      const epochMs = picked[i]!;
+      if (epochMs < lowerBoundMs) continue;
+      if (untilMs !== undefined && epochMs > untilMs) return 0;
+      if (skipBelowMs !== undefined && epochMs < skipBelowMs) {
+        state.emitted++;
+        if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+        continue;
+      }
+      const zdt = this.zdtFromEpochMs(epochMs);
+      if (iterator && !iterator(zdt, state.emitted)) return 0;
+      dates.push(zdt);
+      state.emitted++;
+      if (countLimit !== undefined && state.emitted >= countLimit) return 0;
+    }
+    return 1;
+  }
+
+  private matchesDailyGregorianEpochDay(epochDay: number): boolean {
+    const {byMonthDay, byYearDay, byWeekNo, byDay} = this.opts;
+    if (byDay && (this.allByDayMask & (1 << (isoDayOfWeekOfEpochDay(epochDay) - 1))) === 0) {
+      return false;
+    }
+    if (this.numericByMonthMask !== 0 || byMonthDay || byYearDay) {
+      const civil = gregorianCivilOfEpochDay(epochDay);
+      if (this.numericByMonthMask !== 0 && (this.numericByMonthMask & (1 << civil.month)) === 0) {
+        return false;
+      }
+      if (byMonthDay && !matchesNumericList(civil.day, byMonthDay, civil.daysInMonth)) {
+        return false;
+      }
+      if (byYearDay && !matchesNumericList(civil.dayOfYear, byYearDay, civil.daysInYear)) {
+        return false;
+      }
+    }
+    if (byWeekNo) {
+      const {week, lastWeek} = isoWeekInfoOfEpochDay(epochDay);
+      if (!matchesNumericList(week, byWeekNo, lastWeek)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Unified Gregorian integer generation engine for DAILY, WEEKLY, MONTHLY, and YEARLY
+   * rules (both UTC and named zones), including simple MONTHLY/YEARLY, multi-slot
+   * MONTHLY, full YEARLY (BYDAY/BYMONTHDAY/BYYEARDAY/BYWEEKNO/BYSETPOS), DAILY/WEEKLY
+   * calendar filters & BYSETPOS, DST-gap omission, and streaming iterator callbacks.
+   */
+  private _allGregorianCalendarFastPath(
+    isUtc: boolean,
+    iterator?: InternalRRuleTemporalIterator,
+    queryLowerBound?: Temporal.ZonedDateTime,
+    skipEmitBelowMs?: number,
+  ): Temporal.ZonedDateTime[] | null {
+    const freq = this.opts.freq;
+    if (freq !== 'DAILY' && freq !== 'WEEKLY' && freq !== 'MONTHLY' && freq !== 'YEARLY') {
+      return null;
+    }
+    const interval = this.opts.interval!;
+    if (!Number.isSafeInteger(interval) || interval <= 0) return null;
+    if (this.opts.byMonth?.some((m) => typeof m !== 'number')) return null;
+
+    if (freq === 'WEEKLY' && (this.opts.byYearDay?.length || this.opts.byWeekNo?.length)) {
+      return null;
+    }
+    if (freq === 'MONTHLY' && (this.opts.byYearDay?.length || this.opts.byWeekNo?.length)) {
+      return null;
+    }
+    if (freq === 'YEARLY' && this.opts.byWeekNo && this.hasOrdinalByDay) {
+      return null;
+    }
+    // Avoid scanning centuries of polyfill TZ transitions for very sparse huge-interval rules.
+    if (!isUtc && !isNativeTemporal) {
+      if (freq === 'YEARLY' && interval > 25) return null;
+      if (freq === 'MONTHLY' && interval > 240) return null;
+      if (freq === 'DAILY' && interval > 365 * 20) return null;
+    }
+
+    const slots = this.timeSlots;
+    if (!slots?.length) return null;
+
+    const resolver = isUtc ? undefined : this.getZoneResolver();
+    const startMs = this.getOriginalDtstartEpochMs();
+    const lowerBoundMs = queryLowerBound ? Math.max(startMs, queryLowerBound.epochMilliseconds) : startMs;
+    const untilMs = this.opts.until?.epochMilliseconds;
+    const lastEpochDay = this.untilEpochDay();
+    const countLimit = this.opts.count;
+    const maxIterations = this.maxIterations;
+    const maxCandidates = this.maxCandidateEvaluations;
+
+    const positions = this.opts.bySetPos;
+    let posLimit = 0;
+    let negLimit = 0;
+    let posSet: Set<number> | undefined;
+    let negSet: Set<number> | undefined;
+    if (positions?.length) {
+      for (let i = 0; i < positions.length; i++) {
+        const p = positions[i]!;
+        if (p > 0) {
+          posLimit = Math.max(posLimit, p);
+          (posSet ??= new Set()).add(p);
+        } else {
+          negLimit = Math.max(negLimit, -p);
+          (negSet ??= new Set()).add(-p);
+        }
+      }
+    }
+
+    const dates: Temporal.ZonedDateTime[] = [];
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
+      return dates;
+    }
+    const state = {
+      evaluated: 0,
+      maximumWork: 0,
+      emitted: dates.length,
+      skipEmitBelowMs: iterator && !this.includeDtstart ? skipEmitBelowMs : undefined,
+    };
+
+    if (freq === 'YEARLY') {
+      // An uncached expansion can reuse ranked patterns within this walk, then release them with its result.
+      const scanPatterns: Array<GregorianPeriodPattern | undefined> | undefined =
+        this.opts.cache === false && positions?.length ? [] : undefined;
+      const lastYear =
+        lastEpochDay !== undefined
+          ? gregorianYearMonthOfEpochDay(lastEpochDay).year + (this.opts.byWeekNo ? 1 : 0)
+          : undefined;
+      let year = this.originalDtstart.year;
+      let iterationCount = 0;
+      while (true) {
+        if (lastYear !== undefined && year > lastYear) return dates;
+        if (year <= -271_821 || year >= 275_760) return null;
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+        }
+        let pattern = this.getGregorianYearlyPattern(year, false, scanPatterns);
+        if (pattern.candidates > 0) {
+          const jan1Day = gregorianEpochDay(year, 1, 1);
+          const days = pattern.dayOffsets;
+          if (
+            !isUtc &&
+            pattern.candidates > days.length * slots.length &&
+            resolver!.timeOfDayMayHitGap(
+              slots,
+              (jan1Day + days[0]! - 1) * MS_PER_DAY,
+              (jan1Day + days[days.length - 1]! + 2) * MS_PER_DAY,
+            )
+          ) {
+            // A missing time in the retained ends can pull a discarded middle day into the selection.
+            pattern = this.getGregorianYearlyPattern(year, true);
+          }
+          const status = this.visitGregorianPeriod(
+            jan1Day,
+            pattern.dayOffsets,
+            pattern.selected,
+            slots,
+            isUtc,
+            resolver,
+            lowerBoundMs,
+            untilMs,
+            countLimit,
+            maxCandidates,
+            posLimit,
+            negLimit,
+            posSet,
+            negSet,
+            state,
+            dates,
+            iterator,
+            pattern.candidates,
+          );
+          if (status === 0) return dates;
+          if (status === -1) return null;
+        }
+        year += interval;
+      }
+    }
+
+    if (freq === 'MONTHLY') {
+      const lastMonthIndex =
+        lastEpochDay !== undefined
+          ? (() => {
+              const {year, month} = gregorianYearMonthOfEpochDay(lastEpochDay);
+              return year * 12 + month - 1;
+            })()
+          : undefined;
+      let monthIndex = this.originalDtstart.year * 12 + (this.originalDtstart.month - 1);
+      let iterationCount = 0;
+      while (true) {
+        if (lastMonthIndex !== undefined && monthIndex > lastMonthIndex) return dates;
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+        }
+        const year = Math.floor(monthIndex / 12);
+        const month = monthIndex - year * 12 + 1;
+        if (year <= -271_821 || year >= 275_760) return null;
+        const pattern = this.getGregorianMonthlyPattern(year, month);
+        if (pattern.candidates > 0) {
+          const monthStartDay = gregorianEpochDay(year, month, 1);
+          const status = this.visitGregorianPeriod(
+            monthStartDay,
+            pattern.dayOffsets,
+            pattern.selected,
+            slots,
+            isUtc,
+            resolver,
+            lowerBoundMs,
+            untilMs,
+            countLimit,
+            maxCandidates,
+            posLimit,
+            negLimit,
+            posSet,
+            negSet,
+            state,
+            dates,
+            iterator,
+          );
+          if (status === 0) return dates;
+          if (status === -1) return null;
+        }
+        monthIndex += interval;
+      }
+    }
+
+    const startWallMs = isUtc ? startMs : this.wallMsOf(this.originalDtstart);
+    const startEpochDay = Math.floor(startWallMs / MS_PER_DAY);
+
+    if (freq === 'DAILY') {
+      let epochDay = startEpochDay;
+      if (this.simpleByDayIsoDays?.length) {
+        const firstStep = this.findFirstMatchingDailyStep(
+          isoDayOfWeekOfEpochDay(epochDay),
+          interval,
+          this.simpleByDayIsoDays,
+        );
+        if (firstStep === null) return dates;
+        epochDay += firstStep * interval;
+      }
+      const singleDayOffsets = [0];
+      const dailySelected = positions?.length ? selectedPeriodIndices(slots.length, positions) : undefined;
+      let iterationCount = 0;
+      while (true) {
+        if (lastEpochDay !== undefined && epochDay > lastEpochDay) return dates;
+        if (++iterationCount > maxIterations) {
+          throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+        }
+        if (this.matchesDailyGregorianEpochDay(epochDay)) {
+          const status = this.visitGregorianPeriod(
+            epochDay,
+            singleDayOffsets,
+            dailySelected,
+            slots,
+            isUtc,
+            resolver,
+            lowerBoundMs,
+            untilMs,
+            countLimit,
+            maxCandidates,
+            posLimit,
+            negLimit,
+            posSet,
+            negSet,
+            state,
+            dates,
+            iterator,
+          );
+          if (status === 0) return dates;
+          if (status === -1) return null;
+        }
+        epochDay += interval;
+      }
+    }
+
+    // WEEKLY (with BYMONTH / BYMONTHDAY / BYSETPOS / ordinal BYDAY / iterator)
+    const startDow = isoDayOfWeekOfEpochDay(startEpochDay);
+    const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
+    const wkstDay = weekdayToIsoDay[wkstToken] ?? 1;
+    const dows = this.opts.byDay
+      ? (this.allByDayIsoDays ?? [])
+      : this.opts.byMonthDay?.length
+        ? [1, 2, 3, 4, 5, 6, 7]
+        : [startDow];
+    const baseDayOffsets = dows.map((dw) => (dw - wkstDay + 7) % 7).sort((a, b) => a - b);
+    const weekStepDays = interval * 7;
+    let weekStartDay = startEpochDay - ((startDow - wkstDay + 7) % 7);
+    const hasMonthFilter = this.numericByMonthMask !== 0;
+    const byMonthDay = this.opts.byMonthDay;
+    const needsDayFilter = hasMonthFilter || Boolean(byMonthDay?.length);
+    const filteredOffsets: number[] = [];
+    const unfilteredSelected =
+      !needsDayFilter && positions?.length
+        ? selectedPeriodIndices(baseDayOffsets.length * slots.length, positions)
+        : undefined;
+    let iterationCount = 0;
+    while (true) {
+      if (lastEpochDay !== undefined && weekStartDay > lastEpochDay) return dates;
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+      }
+      let activeOffsets: readonly number[] = baseDayOffsets;
+      if (needsDayFilter) {
+        filteredOffsets.length = 0;
+        for (let i = 0; i < baseDayOffsets.length; i++) {
+          const offset = baseDayOffsets[i]!;
+          const civil = gregorianCivilOfEpochDay(weekStartDay + offset);
+          if (hasMonthFilter && (this.numericByMonthMask & (1 << civil.month)) === 0) continue;
+          if (byMonthDay && !matchesNumericList(civil.day, byMonthDay, civil.daysInMonth)) continue;
+          filteredOffsets.push(offset);
+        }
+        activeOffsets = filteredOffsets;
+      }
+      if (activeOffsets.length > 0) {
+        const status = this.visitGregorianPeriod(
+          weekStartDay,
+          activeOffsets,
+          needsDayFilter ? undefined : unfilteredSelected,
+          slots,
+          isUtc,
+          resolver,
+          lowerBoundMs,
+          untilMs,
+          countLimit,
+          maxCandidates,
+          posLimit,
+          negLimit,
+          posSet,
+          negSet,
+          state,
+          dates,
+          iterator,
+        );
+        if (status === 0) return dates;
+        if (status === -1) return null;
+      }
+      weekStartDay += weekStepDays;
     }
   }
 
@@ -3963,23 +5591,70 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return (this.zoneResolver ??= getZoneOffsetResolver(this.tzid));
   }
 
+  private getOriginalDtstartEpochMs(): number {
+    return (this.originalDtstartEpochMsCache ??= this.originalDtstart.epochMilliseconds);
+  }
+
   private zdtFromEpochMs(epochMs: number): Temporal.ZonedDateTime {
-    // Native Temporal constructs cheaply from epoch nanoseconds, as does the
-    // polyfill in UTC. For other zones on the polyfill, deriving from an
-    // anchored instance via add() skips repeated time-zone slot setup.
+    // Keep this wrapper tiny so V8 inlines native/UTC construction into query hot loops.
     if (isNativeTemporal || this.tzid === 'UTC') {
       return new Temporal.ZonedDateTime(BigInt(epochMs) * NS_PER_MILLISECOND, this.tzid, this.epochCalendarId);
     }
+    return this.zdtFromEpochMsPolyfillNamedZone(epochMs);
+  }
+
+  private zdtFromEpochMsPolyfillNamedZone(epochMs: number): Temporal.ZonedDateTime {
     let anchor = this.emitAnchorZdt;
+    let anchorMs = this.emitAnchorEpochMs ?? 0;
     if (!anchor) {
-      anchor = this.emitAnchorZdt = new Temporal.ZonedDateTime(
-        BigInt(epochMs) * NS_PER_MILLISECOND,
-        this.tzid,
-        this.epochCalendarId,
-      );
-      return anchor;
+      if (this.originalDtstart.timeZoneId === this.tzid && this.canUseEpochMillisecondsPrecisionFlag) {
+        anchor = this.originalDtstart;
+        anchorMs = this.getOriginalDtstartEpochMs();
+        this.emitAnchorZdt = anchor;
+        this.emitAnchorEpochMs = anchorMs;
+      } else {
+        anchor = new Temporal.ZonedDateTime(BigInt(epochMs) * NS_PER_MILLISECOND, this.tzid, this.epochCalendarId);
+        this.emitAnchorZdt = anchor;
+        this.emitAnchorEpochMs = epochMs;
+        return anchor;
+      }
     }
-    return anchor.add({milliseconds: epochMs - anchor.epochMilliseconds});
+    const deltaMs = epochMs - anchorMs;
+    if (deltaMs === 0) {
+      return this.opts.cache === false ? anchor.add(getCachedStepDuration(0)) : anchor;
+    }
+    if (deltaMs >= -MAX_CACHED_STEP_MS && deltaMs <= MAX_CACHED_STEP_MS) {
+      const next = anchor.add(getCachedStepDuration(deltaMs));
+      this.emitAnchorZdt = next;
+      this.emitAnchorEpochMs = epochMs;
+      return next;
+    }
+    if (this.originalDtstart.timeZoneId === this.tzid && this.canUseEpochMillisecondsPrecisionFlag) {
+      const startMs = this.getOriginalDtstartEpochMs();
+      const fromStart = epochMs - startMs;
+      if (fromStart === 0) {
+        this.emitAnchorZdt = this.originalDtstart;
+        this.emitAnchorEpochMs = startMs;
+        return this.opts.cache === false ? this.originalDtstart.add(getCachedStepDuration(0)) : this.originalDtstart;
+      }
+      if (fromStart >= -MAX_CACHED_STEP_MS && fromStart <= MAX_CACHED_STEP_MS) {
+        const next = this.originalDtstart.add(getCachedStepDuration(fromStart));
+        this.emitAnchorZdt = next;
+        this.emitAnchorEpochMs = epochMs;
+        return next;
+      }
+    }
+    if (Number.isSafeInteger(deltaMs)) {
+      const cached = stepDurationCache.get(deltaMs);
+      const next = cached !== undefined ? anchor.add(cached) : anchor.add({milliseconds: deltaMs});
+      this.emitAnchorZdt = next;
+      this.emitAnchorEpochMs = epochMs;
+      return next;
+    }
+    const next = new Temporal.ZonedDateTime(BigInt(epochMs) * NS_PER_MILLISECOND, this.tzid, this.epochCalendarId);
+    this.emitAnchorZdt = next;
+    this.emitAnchorEpochMs = epochMs;
+    return next;
   }
 
   /** Local wall-clock ms (as-if-UTC) of a ZonedDateTime with ms precision. */
@@ -3987,12 +5662,19 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return zdt.epochMilliseconds + zdt.offsetNanoseconds / 1_000_000;
   }
 
-  private canUseTzEpochFastPaths(iterator?: InternalRRuleTemporalIterator): boolean {
+  /** Local UNTIL day, independent of the distance from the first occurrence. */
+  private untilEpochDay(): number | undefined {
+    const until = this.opts.until;
+    if (!until) return undefined;
+    if (this.tzid === 'UTC') return Math.floor(until.epochMilliseconds / MS_PER_DAY);
+    const local = until.timeZoneId === this.tzid ? until : until.withTimeZone(this.tzid);
+    return Math.floor(this.wallMsOf(local) / MS_PER_DAY);
+  }
+
+  private canUseTzEpochFastPaths(): boolean {
     if (
-      iterator ||
       this.tzid === 'UTC' ||
       this.originalDtstart.timeZoneId !== this.tzid ||
-      this.opts.freq === 'YEARLY' ||
       this.opts.rscale ||
       !['iso8601', 'gregory'].includes(this.originalDtstart.calendarId)
     ) {
@@ -4001,21 +5683,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!this.canUseEpochMillisecondsPrecisionFlag) {
       return false;
     }
-    if (
-      this.resolveNumericWallMilliseconds(this.wallMsOf(this.originalDtstart)) !==
-      this.originalDtstart.epochMilliseconds
-    ) {
+    if (this.resolveNumericWallMilliseconds(this.wallMsOf(this.originalDtstart)) !== this.getOriginalDtstartEpochMs()) {
       return false;
     }
     return true;
   }
 
   /**
-   * True if the rule's nominal time of day can be skipped by a DST gap
-   * anywhere in the (estimated) iteration range. Conservatively keep these
-   * rules on the general engine, which omits invalid slots before BYSETPOS and COUNT.
+   * When the budget can bind, expand a potential gap with the checked visitor.
+   * Gap-free DAILY/WEEKLY expansions retain their existing per-occurrence budget.
    */
-  private tzFastPathGapHazard(timeOfDayMs: number | TimeSlots): boolean {
+  private expandedBudgetMayHitGap(slots: TimeSlots): boolean {
     const startMs = this.originalDtstart.epochMilliseconds;
     let endMs: number;
     if (this.opts.until) {
@@ -4025,14 +5703,14 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (spanMs === undefined) return true;
       endMs = startMs + spanMs + 30 * MS_PER_DAY;
     } else {
-      return true; // unreachable behind all()'s COUNT/UNTIL guard; be safe
+      return true;
     }
 
     const MAX_SPAN_MS = 150 * 366 * MS_PER_DAY;
     if (endMs - startMs > MAX_SPAN_MS) {
       return true; // enormous rules: let the general engine handle them
     }
-    return this.getZoneResolver().timeOfDayMayHitGap(timeOfDayMs, startMs - MS_PER_DAY, endMs + MS_PER_DAY);
+    return this.getZoneResolver().timeOfDayMayHitGap(slots, startMs - MS_PER_DAY, endMs + MS_PER_DAY);
   }
 
   /**
@@ -4072,8 +5750,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private allTzEpochFastPath(
     iterator?: InternalRRuleTemporalIterator,
     queryLowerBound?: Temporal.ZonedDateTime,
+    skipEmitBelowMs?: number,
   ): Temporal.ZonedDateTime[] | null {
-    if (!this.canUseTzEpochFastPaths(iterator)) {
+    if (!this.canUseTzEpochFastPaths()) {
       return null;
     }
 
@@ -4085,8 +5764,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         case 'DAILY':
           if (!this.hasOrdinalByDay) {
             return this.opts.byHour || this.opts.byMinute || this.opts.bySecond
-              ? this._allTzDailyExpanded(queryLowerBound)
-              : this._allTzDailySimple();
+              ? this._allTzDailyExpanded(queryLowerBound, iterator)
+              : this._allTzDailySimple(iterator);
           }
           break;
         case 'HOURLY':
@@ -4095,7 +5774,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           if (!this.opts.byDay && !this.opts.byHour && !this.opts.byMinute && !this.opts.bySecond) {
             const stepMs =
               this.opts.freq === 'HOURLY' ? MS_PER_HOUR : this.opts.freq === 'MINUTELY' ? MS_PER_MINUTE : MS_PER_SECOND;
-            return this._allTzFixedStepSimple(stepMs * this.opts.interval!);
+            return this._allTzFixedStepSimple(stepMs * this.opts.interval!, iterator);
           }
           break;
       }
@@ -4108,21 +5787,24 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       this.hasSingleExpandedTimeSlot() &&
       !!(this.opts.byDay || this.opts.byMonthDay)
     ) {
-      return this._allTzMonthlyByDayOrMonthDay();
+      return this._allTzMonthlyByDayOrMonthDay(iterator, queryLowerBound);
     }
 
     if (this.opts.freq === 'WEEKLY' && linearEligible && !this.hasOrdinalByDay) {
       return this.opts.byHour || this.opts.byMinute || this.opts.bySecond
-        ? this._allTzWeeklyExpanded(queryLowerBound)
-        : this._allTzWeeklySimple();
+        ? this._allTzWeeklyExpanded(queryLowerBound, iterator)
+        : this._allTzWeeklySimple(iterator);
     }
 
-    return null;
+    return this._allGregorianCalendarFastPath(false, iterator, queryLowerBound, skipEmitBelowMs);
   }
 
-  private _allTzDailySimple(): Temporal.ZonedDateTime[] | null {
+  private _allTzDailySimple(iterator?: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] | null {
+    const stepDays = this.opts.interval!;
+    if (!isNativeTemporal && stepDays > 365 * 20) return null;
+
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
@@ -4130,12 +5812,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const startWallMs = this.wallMsOf(this.originalDtstart);
     let epochDay = Math.floor(startWallMs / MS_PER_DAY);
     const timeOfDayMs = startWallMs - epochDay * MS_PER_DAY;
-    if (this.tzFastPathGapHazard(timeOfDayMs)) {
-      return null;
-    }
-    const stepDays = this.opts.interval!;
     const allowedDays = this.simpleByDayIsoDays;
+    const allowedMask = this.simpleByDayMask;
     const untilMs = this.opts.until?.epochMilliseconds;
+    const lastEpochDay = this.untilEpochDay();
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const maxCandidates = this.maxCandidateEvaluations;
     let dayOfWeek = isoDayOfWeekOfEpochDay(epochDay);
 
     if (allowedDays?.length) {
@@ -4147,24 +5830,39 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       dayOfWeek = addIsoDays(dayOfWeek, firstMatchingStep * stepDays);
     }
 
+    let evaluated = 0;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && epochDay > lastEpochDay) {
+        break;
+      }
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
 
-      if (!allowedDays || allowedDays.includes(dayOfWeek)) {
-        const resolution = resolver.epochMsForWall(epochDay * MS_PER_DAY + timeOfDayMs);
-        if (resolution.pushed) {
-          return null; // DST gap: defer to the general engine
-        }
-        if (untilMs !== undefined && resolution.epochMs > untilMs) {
-          break;
-        }
-        dates.push(this.zdtFromEpochMs(resolution.epochMs));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
-          break;
+      if (allowedMask === 0 || (allowedMask & (1 << (dayOfWeek - 1))) !== 0) {
+        const wallMs = epochDay * MS_PER_DAY + timeOfDayMs;
+        if (!isSafeTemporalEpochMilliseconds(wallMs)) return null;
+        const epochMs = resolver.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs)) {
+          // Nonexistent wall time in a DST gap: omit without consuming COUNT.
+          if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+        } else {
+          if (untilMs !== undefined && epochMs > untilMs) {
+            break;
+          }
+          if (iterator) {
+            if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+            const zdt = this.zdtFromEpochMs(epochMs);
+            if (!iterator(zdt, dates.length)) break;
+            dates.push(zdt);
+          } else {
+            dates.push(this.zdtFromEpochMs(epochMs));
+            if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+          }
+          if (countLimit !== undefined && dates.length >= countLimit) {
+            break;
+          }
         }
       }
 
@@ -4175,9 +5873,15 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return dates;
   }
 
-  private _allTzDailyExpanded(queryLowerBound?: Temporal.ZonedDateTime): Temporal.ZonedDateTime[] | null {
+  private _allTzDailyExpanded(
+    queryLowerBound?: Temporal.ZonedDateTime,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] | null {
+    const stepDays = this.opts.interval!;
+    if (!isNativeTemporal && stepDays > 365 * 20) return null;
+
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
@@ -4185,11 +5889,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const firstEpochMs = this.firstExpandedEpochMs(queryLowerBound);
     const startWallMs = this.wallMsOf(this.originalDtstart);
     const timeSlotOffsets = this.timeSlots!;
-    if (this.tzFastPathGapHazard(timeSlotOffsets)) return null;
+    const slotCount = timeSlotOffsets.length;
+    const firstSlotOffset = timeSlotOffsets.at(0);
+    const lastSlotOffset = timeSlotOffsets.at(slotCount - 1);
 
-    const stepDays = this.opts.interval!;
     const allowedDays = this.simpleByDayIsoDays;
+    const allowedMask = this.simpleByDayMask;
     const untilMs = this.opts.until?.epochMilliseconds;
+    const lastEpochDay = this.untilEpochDay();
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const maxCandidates = this.maxCandidateEvaluations;
     let epochDay = Math.floor(startWallMs / MS_PER_DAY);
     let dayOfWeek = isoDayOfWeekOfEpochDay(epochDay);
 
@@ -4203,30 +5913,81 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       dayOfWeek = addIsoDays(dayOfWeek, firstMatchingDayOffset);
     }
 
+    let fastDays = slotCount > 1 ? Math.floor(maxCandidates / slotCount) : Infinity;
+    let evaluated = 0;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && epochDay > lastEpochDay) {
+        return dates;
+      }
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
 
-      if (!allowedDays || allowedDays.includes(dayOfWeek)) {
+      if (allowedMask === 0 || (allowedMask & (1 << (dayOfWeek - 1))) !== 0) {
+        if (--fastDays < 0) {
+          if (iterator || this.expandedBudgetMayHitGap(timeSlotOffsets)) return null;
+          fastDays = Infinity;
+        }
         const dayStartWallMs = epochDay * MS_PER_DAY;
-        for (let slot = 0; slot < timeSlotOffsets.length; slot++) {
-          const timeSlotOffset = timeSlotOffsets.at(slot);
-          const resolution = resolver.epochMsForWall(dayStartWallMs + timeSlotOffset);
-          if (resolution.pushed) {
-            return null;
+        if (!isSafeTemporalEpochMilliseconds(dayStartWallMs + lastSlotOffset)) return null;
+        const dayOffset = resolver.wallSpanConstantOffsetMs(
+          dayStartWallMs + firstSlotOffset,
+          dayStartWallMs + lastSlotOffset,
+        );
+        if (!Number.isNaN(dayOffset)) {
+          const dayBaseMs = dayStartWallMs - dayOffset;
+          if (dayBaseMs + lastSlotOffset >= firstEpochMs) {
+            const firstSlot =
+              dayBaseMs + firstSlotOffset < firstEpochMs ? timeSlotOffsets.lowerBound(firstEpochMs - dayBaseMs) : 0;
+            for (let slot = firstSlot; slot < slotCount; slot++) {
+              const epochMs = dayBaseMs + timeSlotOffsets.at(slot);
+              if (untilMs !== undefined && epochMs > untilMs) {
+                return dates;
+              }
+              if (iterator) {
+                if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+                const zdt = this.zdtFromEpochMs(epochMs);
+                if (!iterator(zdt, dates.length)) return dates;
+                dates.push(zdt);
+              } else {
+                dates.push(this.zdtFromEpochMs(epochMs));
+                if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              }
+              if (countLimit !== undefined && dates.length >= countLimit) {
+                return dates;
+              }
+            }
           }
-          if (resolution.epochMs < firstEpochMs) {
-            continue;
-          }
-          if (untilMs !== undefined && resolution.epochMs > untilMs) {
-            return dates;
-          }
-          dates.push(this.zdtFromEpochMs(resolution.epochMs));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
-            return dates;
+        } else {
+          let prevEpochMs = -Infinity;
+          for (let slot = 0; slot < slotCount; slot++) {
+            const wallMs = dayStartWallMs + timeSlotOffsets.at(slot);
+            const epochMs = resolver.resolveWallEpochMs(wallMs);
+            if (Number.isNaN(epochMs)) {
+              if (wallMs + 18 * MS_PER_HOUR >= firstEpochMs) {
+                if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              }
+              continue;
+            }
+            if (epochMs < prevEpochMs) return null;
+            prevEpochMs = epochMs;
+            if (epochMs < firstEpochMs) continue;
+            if (untilMs !== undefined && epochMs > untilMs) {
+              return dates;
+            }
+            if (iterator) {
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              const zdt = this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, dates.length)) return dates;
+              dates.push(zdt);
+            } else {
+              dates.push(this.zdtFromEpochMs(epochMs));
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+            }
+            if (countLimit !== undefined && dates.length >= countLimit) {
+              return dates;
+            }
           }
         }
       }
@@ -4236,40 +5997,53 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private _allTzFixedStepSimple(stepMs: number): Temporal.ZonedDateTime[] | null {
+  private _allTzFixedStepSimple(
+    stepMs: number,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] | null {
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
     const resolver = this.getZoneResolver();
     const untilMs = this.opts.until?.epochMilliseconds;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
     // Mirror rawAdvance(): HOURLY with INTERVAL=1 skips the repeated
     // wall-clock hour on DST fall-back.
     const skipRepeatedWallHour = this.opts.freq === 'HOURLY' && this.opts.interval === 1;
-    const wallHourOf = (epochMs: number): number => {
-      const wallMs = epochMs + resolver.offsetMsAt(epochMs);
-      return Math.floor((((wallMs % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY) / MS_PER_HOUR);
-    };
 
-    let currentMs = this.originalDtstart.epochMilliseconds;
+    let currentMs = this.getOriginalDtstartEpochMs();
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
       if (untilMs !== undefined && currentMs > untilMs) {
         break;
       }
 
-      dates.push(this.zdtFromEpochMs(currentMs));
-      if (this.shouldBreakForCountLimit(dates.length)) {
+      const zdt = this.zdtFromEpochMs(currentMs);
+      if (iterator && !iterator(zdt, dates.length)) {
+        break;
+      }
+      dates.push(zdt);
+      if (countLimit !== undefined && dates.length >= countLimit) {
         break;
       }
 
       let nextMs = currentMs + stepMs;
-      if (skipRepeatedWallHour && wallHourOf(nextMs) === wallHourOf(currentMs)) {
-        nextMs += stepMs;
+      if (skipRepeatedWallHour) {
+        const curOff = resolver.offsetMsAt(currentMs);
+        const nextOff = resolver.offsetMsAt(nextMs);
+        if (nextOff !== curOff) {
+          const curHour = Math.floor(((((currentMs + curOff) % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY) / MS_PER_HOUR);
+          const nextHour = Math.floor(((((nextMs + nextOff) % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY) / MS_PER_HOUR);
+          if (nextHour === curHour) {
+            nextMs += stepMs;
+          }
+        }
       }
       currentMs = nextMs;
     }
@@ -4277,51 +6051,71 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return dates;
   }
 
-  private _allTzWeeklySimple(): Temporal.ZonedDateTime[] | null {
+  private _allTzWeeklySimple(iterator?: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] | null {
+    const stepDaysPerWeek = this.opts.interval! * 7;
+    if (!isNativeTemporal && stepDaysPerWeek > 365 * 20) return null;
+
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
     const resolver = this.getZoneResolver();
     const start = this.originalDtstart;
-    const startEpochMs = start.epochMilliseconds;
+    const startEpochMs = this.getOriginalDtstartEpochMs();
     const startWallMs = this.wallMsOf(start);
     const startEpochDay = Math.floor(startWallMs / MS_PER_DAY);
     const timeOfDayMs = startWallMs - startEpochDay * MS_PER_DAY;
-    if (this.tzFastPathGapHazard(timeOfDayMs)) {
-      return null;
-    }
     const startDayOfWeek = isoDayOfWeekOfEpochDay(startEpochDay);
 
     const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
     const wkstDay = weekdayToIsoDay[wkstToken] ?? 1;
     const targetDays = this.opts.byDay ? [...(this.allByDayIsoDays ?? [])] : [startDayOfWeek];
     const dayOffsets = targetDays.map((day) => (day - wkstDay + 7) % 7).sort((a, b) => a - b);
+    const dayCount = dayOffsets.length;
     const weekStartOffset = (startDayOfWeek - wkstDay + 7) % 7;
     const untilMs = this.opts.until?.epochMilliseconds;
-    const stepDaysPerWeek = this.opts.interval! * 7;
+    const lastEpochDay = this.untilEpochDay();
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const maxCandidates = this.maxCandidateEvaluations;
 
     let weekStartDay = startEpochDay - weekStartOffset;
+    let evaluated = 0;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && weekStartDay > lastEpochDay) {
+        return dates;
       }
-      for (const dayOffset of dayOffsets) {
-        const resolution = resolver.epochMsForWall((weekStartDay + dayOffset) * MS_PER_DAY + timeOfDayMs);
-        if (resolution.pushed) {
-          return null; // DST gap: defer to the general engine
-        }
-        if (resolution.epochMs < startEpochMs) {
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+      }
+      for (let i = 0; i < dayCount; i++) {
+        const wallMs = (weekStartDay + dayOffsets[i]!) * MS_PER_DAY + timeOfDayMs;
+        if (!isSafeTemporalEpochMilliseconds(wallMs)) return null;
+        const epochMs = resolver.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs)) {
+          if (wallMs + 18 * MS_PER_HOUR >= startEpochMs) {
+            if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+          }
           continue;
         }
-        if (untilMs !== undefined && resolution.epochMs > untilMs) {
+        if (epochMs < startEpochMs) {
+          continue;
+        }
+        if (untilMs !== undefined && epochMs > untilMs) {
           return dates;
         }
-        dates.push(this.zdtFromEpochMs(resolution.epochMs));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
+        if (iterator) {
+          if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+          const zdt = this.zdtFromEpochMs(epochMs);
+          if (!iterator(zdt, dates.length)) return dates;
+          dates.push(zdt);
+        } else {
+          dates.push(this.zdtFromEpochMs(epochMs));
+          if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+        }
+        if (countLimit !== undefined && dates.length >= countLimit) {
           return dates;
         }
       }
@@ -4329,9 +6123,15 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private _allTzWeeklyExpanded(queryLowerBound?: Temporal.ZonedDateTime): Temporal.ZonedDateTime[] | null {
+  private _allTzWeeklyExpanded(
+    queryLowerBound?: Temporal.ZonedDateTime,
+    iterator?: InternalRRuleTemporalIterator,
+  ): Temporal.ZonedDateTime[] | null {
+    const stepDaysPerWeek = this.opts.interval! * 7;
+    if (!isNativeTemporal && stepDaysPerWeek > 365 * 20) return null;
+
     const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
+    if (!this.addDtstartIfNeeded(dates, iterator)) {
       return dates;
     }
 
@@ -4341,41 +6141,97 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const startWallMs = this.wallMsOf(start);
     const startEpochDay = Math.floor(startWallMs / MS_PER_DAY);
     const timeSlotOffsets = this.timeSlots!;
-    if (this.tzFastPathGapHazard(timeSlotOffsets)) return null;
+    const slotCount = timeSlotOffsets.length;
+    const firstSlotOffset = timeSlotOffsets.at(0);
+    const lastSlotOffset = timeSlotOffsets.at(slotCount - 1);
 
     const startDayOfWeek = isoDayOfWeekOfEpochDay(startEpochDay);
     const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
     const wkstDay = weekdayToIsoDay[wkstToken] ?? 1;
     const targetDays = this.opts.byDay ? [...(this.allByDayIsoDays ?? [])] : [startDayOfWeek];
     const dayOffsets = targetDays.map((day) => (day - wkstDay + 7) % 7).sort((a, b) => a - b);
+    const dayCount = dayOffsets.length;
     const weekStartOffset = (startDayOfWeek - wkstDay + 7) % 7;
     const untilMs = this.opts.until?.epochMilliseconds;
-    const stepDaysPerWeek = this.opts.interval! * 7;
+    const lastEpochDay = this.untilEpochDay();
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+    const maxCandidates = this.maxCandidateEvaluations;
 
     let weekStartDay = startEpochDay - weekStartOffset;
+    let fastDays = slotCount > 1 ? Math.floor(maxCandidates / slotCount) : Infinity;
+    let evaluated = 0;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (lastEpochDay !== undefined && weekStartDay > lastEpochDay) {
+        return dates;
       }
-      for (const dayOffset of dayOffsets) {
-        const dayStartWallMs = (weekStartDay + dayOffset) * MS_PER_DAY;
-        for (let slot = 0; slot < timeSlotOffsets.length; slot++) {
-          const timeSlotOffset = timeSlotOffsets.at(slot);
-          const resolution = resolver.epochMsForWall(dayStartWallMs + timeSlotOffset);
-          if (resolution.pushed) {
-            return null;
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+      }
+      for (let i = 0; i < dayCount; i++) {
+        if (--fastDays < 0) {
+          if (iterator || this.expandedBudgetMayHitGap(timeSlotOffsets)) return null;
+          fastDays = Infinity;
+        }
+        const dayStartWallMs = (weekStartDay + dayOffsets[i]!) * MS_PER_DAY;
+        if (!isSafeTemporalEpochMilliseconds(dayStartWallMs + lastSlotOffset)) return null;
+        const dayOffset = resolver.wallSpanConstantOffsetMs(
+          dayStartWallMs + firstSlotOffset,
+          dayStartWallMs + lastSlotOffset,
+        );
+        if (!Number.isNaN(dayOffset)) {
+          const dayBaseMs = dayStartWallMs - dayOffset;
+          if (dayBaseMs + lastSlotOffset < firstEpochMs) continue;
+          const firstSlot =
+            dayBaseMs + firstSlotOffset < firstEpochMs ? timeSlotOffsets.lowerBound(firstEpochMs - dayBaseMs) : 0;
+          for (let slot = firstSlot; slot < slotCount; slot++) {
+            const epochMs = dayBaseMs + timeSlotOffsets.at(slot);
+            if (untilMs !== undefined && epochMs > untilMs) {
+              return dates;
+            }
+            if (iterator) {
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              const zdt = this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, dates.length)) return dates;
+              dates.push(zdt);
+            } else {
+              dates.push(this.zdtFromEpochMs(epochMs));
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+            }
+            if (countLimit !== undefined && dates.length >= countLimit) {
+              return dates;
+            }
           }
-          if (resolution.epochMs < firstEpochMs) {
-            continue;
-          }
-          if (untilMs !== undefined && resolution.epochMs > untilMs) {
-            return dates;
-          }
-          dates.push(this.zdtFromEpochMs(resolution.epochMs));
-          this.assertFastPathBudget(dates);
-          if (this.shouldBreakForCountLimit(dates.length)) {
-            return dates;
+        } else {
+          let prevEpochMs = -Infinity;
+          for (let slot = 0; slot < slotCount; slot++) {
+            const wallMs = dayStartWallMs + timeSlotOffsets.at(slot);
+            const epochMs = resolver.resolveWallEpochMs(wallMs);
+            if (Number.isNaN(epochMs)) {
+              if (wallMs + 18 * MS_PER_HOUR >= firstEpochMs) {
+                if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              }
+              continue;
+            }
+            if (epochMs < prevEpochMs) return null;
+            prevEpochMs = epochMs;
+            if (epochMs < firstEpochMs) continue;
+            if (untilMs !== undefined && epochMs > untilMs) {
+              return dates;
+            }
+            if (iterator) {
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+              const zdt = this.zdtFromEpochMs(epochMs);
+              if (!iterator(zdt, dates.length)) return dates;
+              dates.push(zdt);
+            } else {
+              dates.push(this.zdtFromEpochMs(epochMs));
+              if (++evaluated > maxCandidates) this.assertCandidateBudget(evaluated);
+            }
+            if (countLimit !== undefined && dates.length >= countLimit) {
+              return dates;
+            }
           }
         }
       }
@@ -4383,62 +6239,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
   }
 
-  private _allTzMonthlyByDayOrMonthDay(): Temporal.ZonedDateTime[] | null {
-    const dates: Temporal.ZonedDateTime[] = [];
-    if (!this.addDtstartIfNeeded(dates)) {
-      return dates;
-    }
-
-    const resolver = this.getZoneResolver();
-    const startEpochMs = this.originalDtstart.epochMilliseconds;
-    const untilMs = this.opts.until?.epochMilliseconds;
-    // A skipped wall time is omitted before BYSETPOS ranks a month's
-    // candidates, so even an unselected one changes the selection: defer any
-    // month in which a DST gap can skip the (single) time slot. Without
-    // BYSETPOS, the emitted walls checked below are the only ones that matter.
-    const rankedSlotTimeOfDayMs = this.opts.bySetPos ? this.timeSlots!.at(0) : undefined;
-
-    const localUntil = this.opts.until?.withTimeZone(this.tzid).withCalendar('iso8601');
-    const lastMonthIndex = localUntil ? localUntil.year * 12 + localUntil.month - 1 : undefined;
-    let monthIndex = this.originalDtstart.year * 12 + (this.originalDtstart.month - 1);
-    let iterationCount = 0;
-    while (true) {
-      if (lastMonthIndex !== undefined && monthIndex > lastMonthIndex) return dates;
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
-      }
-
-      const {year, month} = this.monthIndexToYearMonth(monthIndex);
-      if (rankedSlotTimeOfDayMs !== undefined) {
-        const monthStartWallMs = gregorianEpochDay(year, month, 1) * MS_PER_DAY;
-        const monthEndWallMs = monthStartWallMs + this.daysInGregorianMonth(year, month) * MS_PER_DAY;
-        if (
-          resolver.timeOfDayMayHitGap(rankedSlotTimeOfDayMs, monthStartWallMs - MS_PER_DAY, monthEndWallMs + MS_PER_DAY)
-        ) {
-          return null;
-        }
-      }
-      // The "epochs" are wall-clock ms; resolve each through the zone table.
-      for (const wallMs of this.generateMonthlyOccurrenceEpochsUtc(year, month)) {
-        const resolution = resolver.epochMsForWall(wallMs);
-        if (resolution.pushed) {
-          return null; // DST gap: defer to the general engine
-        }
-        if (resolution.epochMs < startEpochMs) {
-          continue;
-        }
-        if (untilMs !== undefined && resolution.epochMs > untilMs) {
-          return dates;
-        }
-        dates.push(this.zdtFromEpochMs(resolution.epochMs));
-        this.assertFastPathBudget(dates);
-        if (this.shouldBreakForCountLimit(dates.length)) {
-          return dates;
-        }
-      }
-
-      monthIndex += this.opts.interval!;
-    }
+  private _allTzMonthlyByDayOrMonthDay(
+    iterator?: InternalRRuleTemporalIterator,
+    queryLowerBound?: Temporal.ZonedDateTime,
+  ): Temporal.ZonedDateTime[] | null {
+    return this._allGregorianCalendarFastPath(false, iterator, queryLowerBound);
   }
 
   private processOccurrences(
@@ -4920,6 +6725,92 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.applyCountLimitAndMergeRDates(dates, iterator);
   }
 
+  private matchesSubDailyGregorianEpochDay(epochDay: number): boolean {
+    const {byDay, byMonthDay, byYearDay, byWeekNo} = this.opts;
+    if (byDay && (this.simpleByDayMask & (1 << (isoDayOfWeekOfEpochDay(epochDay) - 1))) === 0) {
+      return false;
+    }
+    if (this.numericByMonthMask !== 0 || byMonthDay || byYearDay) {
+      const civil = gregorianCivilOfEpochDay(epochDay);
+      if (this.numericByMonthMask !== 0 && (this.numericByMonthMask & (1 << civil.month)) === 0) {
+        return false;
+      }
+      if (byMonthDay && !matchesNumericList(civil.day, byMonthDay, civil.daysInMonth)) {
+        return false;
+      }
+      if (byYearDay && !matchesNumericList(civil.dayOfYear, byYearDay, civil.daysInYear)) {
+        return false;
+      }
+    }
+    if (byWeekNo) {
+      const {week, lastWeek} = isoWeekInfoOfEpochDay(epochDay);
+      if (!matchesNumericList(week, byWeekNo, lastWeek)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private nextSubDailyGregorianEpochDay(epochDay: number): number {
+    const months = this.numericByMonths;
+    const {byWeekNo, byYearDay, byMonthDay} = this.opts;
+    const civil =
+      months?.length || byYearDay?.length || byMonthDay?.length ? gregorianCivilOfEpochDay(epochDay) : undefined;
+    if (months?.length && (this.numericByMonthMask & (1 << civil!.month)) === 0) {
+      let nextMonth = 13;
+      let firstMonth = 13;
+      for (let i = 0; i < months.length; i++) {
+        const m = months[i]!;
+        if (m < firstMonth) firstMonth = m;
+        if (m > civil!.month && m < nextMonth) nextMonth = m;
+      }
+      return nextMonth <= 12
+        ? gregorianEpochDay(civil!.year, nextMonth, 1)
+        : gregorianEpochDay(civil!.year + 1, firstMonth, 1);
+    }
+    if (byWeekNo) {
+      const {week, lastWeek} = isoWeekInfoOfEpochDay(epochDay);
+      if (!matchesNumericList(week, byWeekNo, lastWeek)) {
+        return epochDay + (8 - isoDayOfWeekOfEpochDay(epochDay));
+      }
+    }
+    if (byYearDay && !matchesNumericList(civil!.dayOfYear, byYearDay, civil!.daysInYear)) {
+      let minNext = Infinity;
+      for (let i = 0; i < byYearDay.length; i++) {
+        const d = byYearDay[i]!;
+        const target = d > 0 ? d : civil!.daysInYear + d + 1;
+        if (target > civil!.dayOfYear && target <= civil!.daysInYear && target < minNext) {
+          minNext = target;
+        }
+      }
+      return minNext < Infinity ? epochDay + (minNext - civil!.dayOfYear) : gregorianEpochDay(civil!.year + 1, 1, 1);
+    }
+    if (byMonthDay && !matchesNumericList(civil!.day, byMonthDay, civil!.daysInMonth)) {
+      let minNext = Infinity;
+      for (let i = 0; i < byMonthDay.length; i++) {
+        const d = byMonthDay[i]!;
+        const target = d > 0 ? d : civil!.daysInMonth + d + 1;
+        if (target > civil!.day && target <= civil!.daysInMonth && target < minNext) {
+          minNext = target;
+        }
+      }
+      if (minNext < Infinity) return epochDay + (minNext - civil!.day);
+      return civil!.month === 12
+        ? gregorianEpochDay(civil!.year + 1, 1, 1)
+        : gregorianEpochDay(civil!.year, civil!.month + 1, 1);
+    }
+    if (!this.hasOrdinalByDay && this.simpleByDayIsoDays?.length) {
+      const dow = isoDayOfWeekOfEpochDay(epochDay);
+      let minDelta = 8;
+      for (let i = 0; i < this.simpleByDayIsoDays.length; i++) {
+        const delta = ((this.simpleByDayIsoDays[i]! - dow + 6) % 7) + 1;
+        if (delta < minDelta) minDelta = delta;
+      }
+      return epochDay + minDelta;
+    }
+    return epochDay + 1;
+  }
+
   /**
    * HOURLY, MINUTELY, and SECONDLY rules with BYxxx parts (RFC 5545 3.3.10).
    * Periods begin at DTSTART + k * INTERVAL units in exact time, the set the
@@ -4938,7 +6829,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const {freq, byHour, byMinute, bySecond, bySetPos} = this.opts;
     const zone = start.timeZoneId;
     const calendar = start.calendarId;
-    const resolver = getZoneOffsetResolver(zone);
+    const resolver = zone === this.tzid ? this.getZoneResolver() : getZoneOffsetResolver(zone);
     const unitNanoseconds = freq === 'HOURLY' ? NS_PER_HOUR : freq === 'MINUTELY' ? NS_PER_MINUTE : NS_PER_SECOND;
     const stepNanoseconds = unitNanoseconds * BigInt(this.opts.interval!);
     const startNanoseconds = start.epochNanoseconds;
@@ -4950,6 +6841,58 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const expandSeconds = freq === 'SECONDLY' ? undefined : bySecond;
     // Whole-unit steps keep DTSTART's fraction of a second in every period.
     const subsecondNanoseconds = BigInt(start.millisecond * 1_000_000 + start.microsecond * 1_000 + start.nanosecond);
+    const useFastMsZoned = this.canUseEpochMillisecondsPrecisionFlag && zone === this.tzid;
+    const hasDateFilters = Boolean(
+      this.opts.byMonth || this.opts.byWeekNo || this.opts.byYearDay || this.opts.byMonthDay || this.opts.byDay,
+    );
+    const useIntegerGregorianDate = (calendar === 'iso8601' || calendar === 'gregory') && !this.hasOrdinalByDay;
+    const countLimit = this.opts.count;
+    const maxIterations = this.maxIterations;
+    const maxCandidates = this.maxCandidateEvaluations;
+
+    // Precompute O(1) lookup tables for allowed hours, minutes, and seconds.
+    let nextHourTable: Int8Array | undefined;
+    if (byHour?.length) {
+      nextHourTable = new Int8Array(24);
+      for (let h = 0; h < 24; h++) {
+        let next = 24;
+        for (let i = 0; i < byHour.length; i++) {
+          if (byHour[i]! >= h) {
+            next = byHour[i]!;
+            break;
+          }
+        }
+        nextHourTable[h] = next;
+      }
+    }
+    let nextMinuteTable: Int8Array | undefined;
+    if (limitMinutes?.length) {
+      nextMinuteTable = new Int8Array(60);
+      for (let m = 0; m < 60; m++) {
+        let next = 60;
+        for (let i = 0; i < limitMinutes.length; i++) {
+          if (limitMinutes[i]! >= m) {
+            next = limitMinutes[i]!;
+            break;
+          }
+        }
+        nextMinuteTable[m] = next;
+      }
+    }
+    let nextSecondTable: Int8Array | undefined;
+    if (limitSeconds?.length) {
+      nextSecondTable = new Int8Array(60);
+      for (let s = 0; s < 60; s++) {
+        let next = 60;
+        for (let i = 0; i < limitSeconds.length; i++) {
+          if (limitSeconds[i]! >= s) {
+            next = limitSeconds[i]!;
+            break;
+          }
+        }
+        nextSecondTable[s] = next;
+      }
+    }
 
     const milliseconds = (epochNanoseconds: bigint) => Number(floorDivBigInt(epochNanoseconds, NS_PER_MILLISECOND));
     /** The first offset transition in (from, to], in nanoseconds. */
@@ -4965,16 +6908,41 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     // Occurrences are the only values that need Temporal objects.
     let anchor: Temporal.ZonedDateTime | undefined;
     const zoned = (epochNanoseconds: bigint): Temporal.ZonedDateTime => {
+      if (useFastMsZoned) {
+        return this.zdtFromEpochMs(Number(epochNanoseconds / NS_PER_MILLISECOND));
+      }
       if (isNativeTemporal || zone === 'UTC') return new Temporal.ZonedDateTime(epochNanoseconds, zone, calendar);
       anchor ??= new Temporal.ZonedDateTime(epochNanoseconds, zone, calendar);
       const delta = epochNanoseconds - anchor.epochNanoseconds;
       const deltaMilliseconds = floorDivBigInt(delta, NS_PER_MILLISECOND);
+      const remNanoseconds = Number(delta - deltaMilliseconds * NS_PER_MILLISECOND);
+      if (remNanoseconds === 0) {
+        const deltaMsNum = Number(deltaMilliseconds);
+        if (deltaMsNum >= -MAX_CACHED_STEP_MS && deltaMsNum <= MAX_CACHED_STEP_MS) {
+          const next = anchor.add(getCachedStepDuration(deltaMsNum));
+          anchor = next;
+          return next;
+        }
+      }
       return anchor.add({
         milliseconds: Number(deltaMilliseconds),
-        nanoseconds: Number(delta - deltaMilliseconds * NS_PER_MILLISECOND),
+        nanoseconds: remNanoseconds,
       });
     };
     // The first instant of a date; no earlier instant falls on it.
+    const dateStartFromEpochDay = (day: number): bigint => {
+      const wallMs = day * MS_PER_DAY;
+      if (isSafeTemporalEpochMilliseconds(wallMs)) {
+        const epochMs = resolver.resolveWallEpochMs(wallMs);
+        if (!Number.isNaN(epochMs) && isSafeTemporalEpochMilliseconds(epochMs)) {
+          return BigInt(epochMs) * NS_PER_MILLISECOND;
+        }
+      }
+      const {year, month} = gregorianYearMonthOfEpochDay(day);
+      return new Temporal.PlainDate(year, month, day - gregorianEpochDay(year, month, 1) + 1, calendar).toZonedDateTime(
+        zone,
+      ).epochNanoseconds;
+    };
     const dateStart = (date: Temporal.PlainDate): bigint => date.toZonedDateTime(zone).epochNanoseconds;
     // A later hour, minute, or second of the same day, measured in exact time
     // from the period so a repeated hour is not skipped. Stop at any offset
@@ -4982,14 +6950,43 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const withinDay = (from: bigint, deltaNanoseconds: bigint): bigint =>
       transitionBetween(from, from + deltaNanoseconds - 1n) ?? from + deltaNanoseconds;
 
+    // Monotonic emission guard avoids BigInt Set hashing on 99.99% of occurrences.
+    let maxEmittedNs = dates.length > 0 ? dates[dates.length - 1]!.epochNanoseconds : -(10n ** 30n);
+    const emitCandidateNs = (candidateNs: bigint): boolean => {
+      if (candidateNs < startNanoseconds) return true;
+      if (untilNanoseconds !== undefined && candidateNs > untilNanoseconds) return false;
+      if (candidateNs > maxEmittedNs) {
+        maxEmittedNs = candidateNs;
+        if (work.seenOccurrences.size > 0) {
+          work.seenOccurrences.add(candidateNs);
+        }
+      } else {
+        if (work.seenOccurrences.size === 0 && dates.length > 0) {
+          for (const date of dates) work.seenOccurrences.add(date.epochNanoseconds);
+        }
+        if (work.seenOccurrences.has(candidateNs)) return true;
+        work.seenOccurrences.add(candidateNs);
+      }
+      if (iterator && this.isExcludedEpoch(candidateNs)) return true;
+      const zdt = zoned(candidateNs);
+      if (iterator && !iterator(zdt, dates.length)) return false;
+      dates.push(zdt);
+      return countLimit === undefined || dates.length < countLimit;
+    };
+
+    const hasExpansion = Boolean(expandMinutes || expandSeconds);
+    const hasSetPos = Boolean(bySetPos?.length);
+    const expMins = expandMinutes;
+    const expSecs = expandSeconds;
+
     let cachedEpochDay: number | undefined;
     let cachedDate: Temporal.PlainDate | undefined;
-    let cachedDateMatches = false;
+    let cachedDateMatches = !hasDateFilters;
     let index = 0n;
     let iterationCount = 0;
     while (true) {
-      if (++iterationCount > this.maxIterations) {
-        throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
       }
       const periodNanoseconds = startNanoseconds + index * stepNanoseconds;
       // Expansions stay within the period's hour or minute, so a period that
@@ -5015,27 +7012,33 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           }
         }
       }
-      if (epochDay !== cachedEpochDay) {
-        const {year, month} = gregorianYearMonthOfEpochDay(epochDay);
+      if (hasDateFilters && epochDay !== cachedEpochDay) {
         cachedEpochDay = epochDay;
-        cachedDate = new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1, calendar);
-        cachedDateMatches = this.matchesSubDailyDate(cachedDate);
+        if (useIntegerGregorianDate) {
+          cachedDateMatches = this.matchesSubDailyGregorianEpochDay(epochDay);
+        } else {
+          const {year, month} = gregorianYearMonthOfEpochDay(epochDay);
+          cachedDate = new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1, calendar);
+          cachedDateMatches = this.matchesSubDailyDate(cachedDate);
+        }
       }
 
       // The earliest instant at which a failed limit can next be satisfied.
       let windowStart: bigint | undefined;
       if (!cachedDateMatches) {
-        windowStart = dateStart(this.nextSubDailyDateCandidate(cachedDate!));
-      } else if (byHour && !byHour.includes(hour)) {
-        const nextHour = byHour.find((value) => value > hour) ?? 24;
+        windowStart = useIntegerGregorianDate
+          ? dateStartFromEpochDay(this.nextSubDailyGregorianEpochDay(epochDay))
+          : dateStart(this.nextSubDailyDateCandidate(cachedDate!));
+      } else if (nextHourTable !== undefined && nextHourTable[hour] !== hour) {
+        const nextHour = nextHourTable[hour]!;
         const elapsed = BigInt((minute * 60 + second) * 1_000) * NS_PER_MILLISECOND + subsecondNanoseconds;
         windowStart = withinDay(periodNanoseconds, BigInt(nextHour - hour) * NS_PER_HOUR - elapsed);
-      } else if (limitMinutes && !limitMinutes.includes(minute)) {
-        const nextMinute = limitMinutes.find((value) => value > minute) ?? 60;
+      } else if (nextMinuteTable !== undefined && nextMinuteTable[minute] !== minute) {
+        const nextMinute = nextMinuteTable[minute]!;
         const elapsed = BigInt(second * 1_000) * NS_PER_MILLISECOND + subsecondNanoseconds;
         windowStart = withinDay(periodNanoseconds, BigInt(nextMinute - minute) * NS_PER_MINUTE - elapsed);
-      } else if (limitSeconds && !limitSeconds.includes(second)) {
-        const nextSecond = limitSeconds.find((value) => value > second) ?? 60;
+      } else if (nextSecondTable !== undefined && nextSecondTable[second] !== second) {
+        const nextSecond = nextSecondTable[second]!;
         windowStart = withinDay(periodNanoseconds, BigInt(nextSecond - second) * NS_PER_SECOND - subsecondNanoseconds);
       }
       if (windowStart !== undefined) {
@@ -5047,10 +7050,62 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         continue;
       }
 
+      if (!hasExpansion && !hasSetPos) {
+        if (++work.evaluated > maxCandidates) this.assertCandidateBudget(work.evaluated);
+        if (!emitCandidateNs(periodNanoseconds)) {
+          return this.applyCountLimitAndMergeRDates(dates, iterator);
+        }
+        index += 1n;
+        continue;
+      }
+
+      if (!hasSetPos) {
+        const minM = expMins ? expMins[0]! : minute;
+        const maxM = expMins ? expMins[expMins.length - 1]! : minute;
+        const minS = expSecs ? expSecs[0]! : second;
+        const maxS = expSecs ? expSecs[expSecs.length - 1]! : second;
+        const minDelta = BigInt((minM - minute) * 60 + (minS - second)) * NS_PER_SECOND;
+        const maxDelta = BigInt((maxM - minute) * 60 + (maxS - second)) * NS_PER_SECOND;
+        const spanStart = minDelta < 0n ? periodNanoseconds + minDelta : periodNanoseconds;
+        const spanEnd = maxDelta > 0n ? periodNanoseconds + maxDelta : periodNanoseconds;
+        if (transitionBetween(spanStart, spanEnd) === undefined) {
+          if (expMins && expSecs) {
+            for (let mi = 0; mi < expMins.length; mi++) {
+              const mDelta = (expMins[mi]! - minute) * 60;
+              for (let si = 0; si < expSecs.length; si++) {
+                if (++work.evaluated > maxCandidates) this.assertCandidateBudget(work.evaluated);
+                const candidateNs = periodNanoseconds + BigInt(mDelta + (expSecs[si]! - second)) * NS_PER_SECOND;
+                if (!emitCandidateNs(candidateNs)) {
+                  return this.applyCountLimitAndMergeRDates(dates, iterator);
+                }
+              }
+            }
+          } else if (expMins) {
+            for (let mi = 0; mi < expMins.length; mi++) {
+              if (++work.evaluated > maxCandidates) this.assertCandidateBudget(work.evaluated);
+              const candidateNs = periodNanoseconds + BigInt((expMins[mi]! - minute) * 60) * NS_PER_SECOND;
+              if (!emitCandidateNs(candidateNs)) {
+                return this.applyCountLimitAndMergeRDates(dates, iterator);
+              }
+            }
+          } else {
+            for (let si = 0; si < expSecs!.length; si++) {
+              if (++work.evaluated > maxCandidates) this.assertCandidateBudget(work.evaluated);
+              const candidateNs = periodNanoseconds + BigInt(expSecs![si]! - second) * NS_PER_SECOND;
+              if (!emitCandidateNs(candidateNs)) {
+                return this.applyCountLimitAndMergeRDates(dates, iterator);
+              }
+            }
+          }
+          index += 1n;
+          continue;
+        }
+      }
+
       const candidates: bigint[] = [];
       let period: Temporal.ZonedDateTime | undefined;
-      for (const candidateMinute of expandMinutes ?? [minute]) {
-        for (const candidateSecond of expandSeconds ?? [second]) {
+      for (const candidateMinute of expMins ?? [minute]) {
+        for (const candidateSecond of expSecs ?? [second]) {
           this.recordCandidateEvaluation(work);
           const delta = BigInt((candidateMinute - minute) * 60 + (candidateSecond - second)) * NS_PER_SECOND;
           const candidateNanoseconds = periodNanoseconds + delta;
@@ -5070,13 +7125,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         }
       }
       candidates.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-      const selected = bySetPos?.length
+      const selected = hasSetPos
         ? this.applyBySetPosToSortedList(candidates).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
         : candidates;
       for (let position = 0; position < selected.length; position++) {
         const candidate = selected[position]!;
         if (candidate < startNanoseconds || (position > 0 && candidate === selected[position - 1])) continue;
-        if (!this.processOccurrence(zoned(candidate), dates, start, iterator, undefined, work)) {
+        if (!emitCandidateNs(candidate)) {
           return this.applyCountLimitAndMergeRDates(dates, iterator);
         }
       }
@@ -5201,6 +7256,80 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.applyCountLimitAndMergeRDates(dates, iterator);
   }
 
+  private allDirectPublicFastPath(): TOutput[] | null {
+    const outputConstructor = this.outputTemporal?.ZonedDateTime;
+    if (
+      !outputConstructor ||
+      (outputConstructor as unknown) === Temporal.ZonedDateTime ||
+      this.outputConstructorFastPathAvailable === false ||
+      this.opts.rDate?.length ||
+      this.opts.exDate?.length ||
+      this.includeDtstart ||
+      this.opts.count === 0 ||
+      this.opts.rscale ||
+      !this.canUseEpochMillisecondsPrecisionFlag ||
+      this.originalDtstart.timeZoneId !== this.tzid ||
+      !['iso8601', 'gregory'].includes(this.originalDtstart.calendarId) ||
+      this.opts.byMonth ||
+      this.opts.byMonthDay ||
+      this.opts.byYearDay ||
+      this.opts.byWeekNo ||
+      this.opts.bySetPos ||
+      this.opts.byDay ||
+      this.opts.byHour ||
+      this.opts.byMinute ||
+      this.opts.bySecond
+    ) {
+      return null;
+    }
+    const freq = this.opts.freq;
+    if (freq !== 'SECONDLY' && freq !== 'MINUTELY' && freq !== 'HOURLY') {
+      return null;
+    }
+    if (this.opts.count === undefined && !this.opts.until) {
+      throw new Error('all() requires iterator when no COUNT/UNTIL');
+    }
+    const startMs = this.getOriginalDtstartEpochMs();
+    const untilMs = this.opts.until?.epochMilliseconds;
+    if (untilMs !== undefined && untilMs < startMs) return [];
+
+    const stepMs =
+      (freq === 'HOURLY' ? MS_PER_HOUR : freq === 'MINUTELY' ? MS_PER_MINUTE : MS_PER_SECOND) * this.opts.interval!;
+    if (!Number.isSafeInteger(stepMs) || stepMs <= 0) return null;
+
+    const tzid = this.tzid;
+    const calId = this.originalDtstart.calendarId;
+    const skipRepeatedWallHour = tzid !== 'UTC' && freq === 'HOURLY' && this.opts.interval === 1;
+    const resolver = skipRepeatedWallHour ? this.getZoneResolver() : undefined;
+    const maxIterations = this.maxIterations;
+    const countLimit = this.opts.count;
+
+    const out = [this.constructPublicDate(BigInt(startMs) * NS_PER_MILLISECOND, tzid, calId)];
+    if (countLimit !== undefined && out.length >= countLimit) return out;
+    let iterationCount = 1;
+    let currentMs = startMs;
+    while (true) {
+      let nextMs = currentMs + stepMs;
+      if (skipRepeatedWallHour) {
+        const curOff = resolver!.offsetMsAt(currentMs);
+        const nextOff = resolver!.offsetMsAt(nextMs);
+        if (nextOff !== curOff) {
+          const curHour = Math.floor(((((currentMs + curOff) % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY) / MS_PER_HOUR);
+          const nextHour = Math.floor(((((nextMs + nextOff) % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY) / MS_PER_HOUR);
+          if (nextHour === curHour) nextMs += stepMs;
+        }
+      }
+      currentMs = nextMs;
+      if (++iterationCount > maxIterations) {
+        throw new Error(`Maximum iterations (${maxIterations}) exceeded in all()`);
+      }
+      if (untilMs !== undefined && currentMs > untilMs) break;
+      out.push(this.constructPublicDate(BigInt(currentMs) * NS_PER_MILLISECOND, tzid, calId));
+      if (countLimit !== undefined && out.length >= countLimit) break;
+    }
+    return out;
+  }
+
   /**
    * Returns all occurrences of the rule.
    * @param iterator - An optional callback iterator function that can be used to filter or modify the occurrences.
@@ -5221,24 +7350,32 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return publicDates;
     }
 
-    if (!iterator && this.opts.cache !== false) {
+    if (this.opts.cache !== false) {
       // Rule instances are immutable, so the full occurrence list of a bounded
       // rule can be computed once and shared; return a copy so callers may
       // mutate the array they receive.
-      if (!this.allResultCache) {
-        this.allResultCache = this.allInternal();
-      }
       if (!this.publicAllResultCache) {
-        this.publicAllResultCache = this.toPublicDates(this.allResultCache);
+        const direct = this.allDirectPublicFastPath();
+        if (direct) {
+          this.publicAllResultCache = direct;
+        } else {
+          if (!this.allResultCache) {
+            this.allResultCache = this.allInternal();
+          }
+          this.publicAllResultCache = this.toPublicDates(this.allResultCache);
+        }
       }
       return this.publicAllResultCache.slice();
     }
+    const direct = this.allDirectPublicFastPath();
+    if (direct) return direct;
     return this.toPublicDates(this.allInternal());
   }
 
   private allInternal(
     iterator?: InternalRRuleTemporalIterator,
     queryLowerBound?: Temporal.ZonedDateTime,
+    skipEmitBelowMs?: number,
   ): Temporal.ZonedDateTime[] {
     if (this.opts.count === undefined && !this.opts.until && !iterator) {
       throw new Error('all() requires iterator when no COUNT/UNTIL');
@@ -5279,14 +7416,25 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       this.addDtstartIfNeeded(dates, iterator);
       return this.applyCountLimitAndMergeRDates(dates, iterator);
     }
-    const utcFastPathDates = this.allUtcFastPath(iterator, queryLowerBound);
+    if (iterator) {
+      // Integer paths can restart on the general engine at a range boundary.
+      // Let the retry rebuild its prefix without delivering it to the caller twice.
+      const visit = iterator;
+      let nextIndex = 0;
+      iterator = (date, index) => {
+        if (index < nextIndex) return true;
+        nextIndex = index + 1;
+        return visit(date, index);
+      };
+    }
+    const utcFastPathDates = this.allUtcFastPath(iterator, queryLowerBound, skipEmitBelowMs);
     if (utcFastPathDates) {
       return this.opts.rDate || this.opts.exDate
         ? this.applyCountLimitAndMergeRDates(utcFastPathDates)
         : utcFastPathDates;
     }
 
-    const tzFastPathDates = this.allTzEpochFastPath(iterator, queryLowerBound);
+    const tzFastPathDates = this.allTzEpochFastPath(iterator, queryLowerBound, skipEmitBelowMs);
     if (tzFastPathDates) {
       // Like UTC generation, compute the COUNT-bounded rule first, then union
       // RDATE and subtract EXDATE. Streaming uses the recurrence-set iterator.
@@ -5726,22 +7874,40 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     if (!this.opts.rDate && !this.opts.exDate) {
-      const dates = new Array<Temporal.ZonedDateTime>(endIndex - firstIndex);
-      for (let index = firstIndex; index < endIndex; index++) {
-        const candidate = plan.select(index);
-        if (!candidate) return {handled: false};
-        dates[index - firstIndex] = this.zdtFromEpochMs(candidate.epochMilliseconds);
+      const count = endIndex - firstIndex;
+      const dates = new Array<Temporal.ZonedDateTime>(count);
+      const epochAt = plan.epochAt;
+      if (epochAt) {
+        for (let index = firstIndex; index < endIndex; index++) {
+          const epochMilliseconds = epochAt(index);
+          if (Number.isNaN(epochMilliseconds)) return {handled: false};
+          dates[index - firstIndex] = this.zdtFromEpochMs(epochMilliseconds);
+        }
+      } else {
+        for (let index = firstIndex; index < endIndex; index++) {
+          const candidate = plan.select(index);
+          if (!candidate) return {handled: false};
+          dates[index - firstIndex] = this.zdtFromEpochMs(candidate.epochMilliseconds);
+        }
       }
       return {handled: true, value: dates};
     }
 
     const ruleDates: Temporal.ZonedDateTime[] = [];
+    const epochAt = plan.epochAt;
     for (let index = firstIndex; index < endIndex; index++) {
-      const candidate = plan.select(index);
-      if (!candidate) return {handled: false};
-      const candidateEpochNanoseconds = BigInt(candidate.epochMilliseconds) * NS_PER_MILLISECOND;
+      let epochMilliseconds: number;
+      if (epochAt) {
+        epochMilliseconds = epochAt(index);
+        if (Number.isNaN(epochMilliseconds)) return {handled: false};
+      } else {
+        const candidate = plan.select(index);
+        if (!candidate) return {handled: false};
+        epochMilliseconds = candidate.epochMilliseconds;
+      }
+      const candidateEpochNanoseconds = BigInt(epochMilliseconds) * NS_PER_MILLISECOND;
       if (!this.isExcludedEpoch(candidateEpochNanoseconds)) {
-        ruleDates.push(this.zdtFromEpochMs(candidate.epochMilliseconds));
+        ruleDates.push(this.zdtFromEpochMs(epochMilliseconds));
       }
     }
 
@@ -5778,27 +7944,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return Math.min(limit, iterations, candidates);
   }
 
-  /** Resolve a period's wall times, or null when any needs the general engine (e.g. a DST gap). */
-  private resolvePeriodEpochs(plan: PeriodQueryPlan, period: number): number[] | null {
-    if (plan.rankedPeriodWallSpan && this.tzid !== 'UTC') {
-      const span = plan.rankedPeriodWallSpan(period);
-      if (!span) return null;
-      const resolver = this.getZoneResolver();
-      if (resolver.timeOfDayMayHitGap(this.timeSlots!, span[0] - MS_PER_DAY, span[1] + MS_PER_DAY)) {
-        return null;
-      }
-    }
-    const walls = plan.wallsForPeriod(period);
-    if (!walls) return null;
-    const epochs = new Array<number>(walls.length);
-    for (let index = 0; index < walls.length; index++) {
-      const epochMilliseconds = this.resolveNumericWallMilliseconds(walls[index]!);
-      if (epochMilliseconds === null) return null;
-      epochs[index] = epochMilliseconds;
-    }
-    return epochs;
-  }
-
   private isExcludedEpochMilliseconds(epochMilliseconds: number): boolean {
     return Boolean(this.opts.exDate?.length) && this.isExcludedEpoch(BigInt(epochMilliseconds) * NS_PER_MILLISECOND);
   }
@@ -5820,11 +7965,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const fromMs = Math.max(lowerMs, startMs);
     if (untilMs !== undefined && fromMs > untilMs) return null;
     const budget = this.periodScanBudget(plan, budgetFactor, PERIOD_SCAN_LIMIT);
-    const visit = (epochMilliseconds: number): number | null | undefined => {
-      if (untilMs !== undefined && epochMilliseconds > untilMs) return null;
-      if (stopAfterMs !== undefined && epochMilliseconds > stopAfterMs) return epochMilliseconds;
-      return this.isExcludedEpochMilliseconds(epochMilliseconds) ? undefined : epochMilliseconds;
-    };
+    const hasExDate = Boolean(this.opts.exDate?.length);
 
     const step = plan.stepMilliseconds;
     if (step !== undefined) {
@@ -5833,21 +7974,123 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       else if (epochMilliseconds - step >= fromMs) epochMilliseconds -= step;
       for (let scanned = 0; scanned < budget; scanned++, epochMilliseconds += step) {
         if (!isSafeTemporalEpochMilliseconds(epochMilliseconds)) return undefined;
-        const result = visit(epochMilliseconds);
-        if (result !== undefined) return result;
+        if (untilMs !== undefined && epochMilliseconds > untilMs) return null;
+        if (stopAfterMs !== undefined && epochMilliseconds > stopAfterMs) return epochMilliseconds;
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMilliseconds)) return epochMilliseconds;
       }
       return undefined;
     }
 
+    const patternOf = plan.patternForPeriod!;
+    const baseDayOf = plan.baseDayForPeriod!;
+    const rankedSpan = plan.rankedPeriodWallSpan;
+    const utc = this.tzid === 'UTC';
+    const resolver = utc ? undefined : this.getZoneResolver();
+    const slots = this.timeSlots!;
+    const slotCount = slots.length;
+    const firstSlotOffset = slots.at(0);
+    const lastSlotOffset = slots.at(slotCount - 1);
+
     // Any offset is under a day, so earlier periods resolve before fromMs.
-    let period = Math.max(0, plan.periodOfWall(this.tzid === 'UTC' ? fromMs : fromMs - MS_PER_DAY));
+    let period = Math.max(0, plan.periodOfWall(utc ? fromMs : fromMs - MS_PER_DAY));
     for (let scanned = 0; scanned < budget; scanned++, period++) {
-      const epochs = this.resolvePeriodEpochs(plan, period);
-      if (!epochs) return undefined;
-      for (const epochMilliseconds of epochs) {
-        if (epochMilliseconds < fromMs) continue;
-        const result = visit(epochMilliseconds);
-        if (result !== undefined) return result;
+      if (rankedSpan && !utc) {
+        const span = rankedSpan(period);
+        if (!span) return undefined;
+        if (resolver!.timeOfDayMayHitGap(slots, span[0] - MS_PER_DAY, span[1] + MS_PER_DAY)) return undefined;
+      }
+      const pattern = patternOf(period);
+      if (!pattern) return undefined;
+      const count = pattern.count;
+      if (count === 0) continue;
+
+      const baseDay = baseDayOf(period);
+      const dayOffsets = pattern.dayOffsets;
+      const firstWallMs = (baseDay + dayOffsets[0]!) * MS_PER_DAY + firstSlotOffset;
+      const lastWallMs = (baseDay + dayOffsets[dayOffsets.length - 1]!) * MS_PER_DAY + lastSlotOffset;
+      if (!isSafeTemporalEpochMilliseconds(firstWallMs) || !isSafeTemporalEpochMilliseconds(lastWallMs)) {
+        return undefined;
+      }
+
+      const constOffset = utc ? 0 : resolver!.wallSpanConstantOffsetMs(firstWallMs, lastWallMs);
+      const selected = pattern.selected;
+
+      if (!Number.isNaN(constOffset)) {
+        if (
+          !isSafeTemporalEpochMilliseconds(firstWallMs - constOffset) ||
+          !isSafeTemporalEpochMilliseconds(lastWallMs - constOffset)
+        ) {
+          return undefined;
+        }
+        if (lastWallMs - constOffset < fromMs) continue;
+
+        if (count === 1) {
+          let epochMs: number;
+          if (!selected && slotCount === 1) {
+            epochMs = firstWallMs - constOffset;
+          } else {
+            const idx = selected ? selected[0]! : 0;
+            epochMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY +
+              slots.at(idx % slotCount) -
+              constOffset;
+          }
+          if (epochMs < fromMs) continue;
+          if (untilMs !== undefined && epochMs > untilMs) return null;
+          if (stopAfterMs !== undefined && epochMs > stopAfterMs) return epochMs;
+          if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          continue;
+        }
+
+        const targetWall = fromMs + constOffset;
+        let lo = 0;
+        let hi = count;
+        if (!selected && slotCount === 1) {
+          const baseWall = baseDay * MS_PER_DAY + firstSlotOffset;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (baseWall + dayOffsets[mid]! * MS_PER_DAY >= targetWall) hi = mid;
+            else lo = mid + 1;
+          }
+          for (let i = lo; i < count; i++) {
+            const epochMs = baseWall + dayOffsets[i]! * MS_PER_DAY - constOffset;
+            if (untilMs !== undefined && epochMs > untilMs) return null;
+            if (stopAfterMs !== undefined && epochMs > stopAfterMs) return epochMs;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          }
+        } else {
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const idx = selected ? selected[mid]! : mid;
+            const wallMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+            if (wallMs >= targetWall) hi = mid;
+            else lo = mid + 1;
+          }
+          for (let i = lo; i < count; i++) {
+            const idx = selected ? selected[i]! : i;
+            const epochMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY +
+              slots.at(idx % slotCount) -
+              constOffset;
+            if (untilMs !== undefined && epochMs > untilMs) return null;
+            if (stopAfterMs !== undefined && epochMs > stopAfterMs) return epochMs;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          }
+        }
+        continue;
+      }
+
+      // Period straddles a DST transition: resolve element-by-element.
+      for (let i = 0; i < count; i++) {
+        const idx = selected ? selected[i]! : i;
+        const wallMs = (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = resolver!.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs) || !isSafeTemporalEpochMilliseconds(epochMs)) return undefined;
+        if (epochMs < fromMs) continue;
+        if (untilMs !== undefined && epochMs > untilMs) return null;
+        if (stopAfterMs !== undefined && epochMs > stopAfterMs) return epochMs;
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
       }
     }
     return undefined;
@@ -5866,11 +8109,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (toMs < startMs) return null;
     // The general engine can revisit four times these periods (see tryPeriodPrevious()).
     const budget = this.periodScanBudget(plan, 8, PERIOD_SCAN_LIMIT);
-    const visit = (epochMilliseconds: number): number | null | undefined => {
-      if (epochMilliseconds < startMs) return null;
-      if (stopBeforeMs !== undefined && epochMilliseconds < stopBeforeMs) return epochMilliseconds;
-      return this.isExcludedEpochMilliseconds(epochMilliseconds) ? undefined : epochMilliseconds;
-    };
+    const hasExDate = Boolean(this.opts.exDate?.length);
 
     const step = plan.stepMilliseconds;
     if (step !== undefined) {
@@ -5878,23 +8117,124 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (epochMilliseconds > toMs) epochMilliseconds -= step;
       else if (epochMilliseconds + step <= toMs) epochMilliseconds += step;
       for (let scanned = 0; scanned < budget; scanned++, epochMilliseconds -= step) {
-        const result = visit(epochMilliseconds);
-        if (result !== undefined) return result;
+        if (epochMilliseconds < startMs) return null;
+        if (stopBeforeMs !== undefined && epochMilliseconds < stopBeforeMs) return epochMilliseconds;
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMilliseconds)) return epochMilliseconds;
       }
       return undefined;
     }
 
+    const patternOf = plan.patternForPeriod!;
+    const baseDayOf = plan.baseDayForPeriod!;
+    const rankedSpan = plan.rankedPeriodWallSpan;
+    const utc = this.tzid === 'UTC';
+    const resolver = utc ? undefined : this.getZoneResolver();
+    const slots = this.timeSlots!;
+    const slotCount = slots.length;
+    const firstSlotOffset = slots.at(0);
+    const lastSlotOffset = slots.at(slotCount - 1);
+
     // Any offset is under a day, so later periods resolve after toMs.
-    let period = plan.periodOfWall(this.tzid === 'UTC' ? toMs : toMs + MS_PER_DAY);
+    let period = plan.periodOfWall(utc ? toMs : toMs + MS_PER_DAY);
     for (let scanned = 0; scanned < budget; scanned++, period--) {
       if (period < 0) return null;
-      const epochs = this.resolvePeriodEpochs(plan, period);
-      if (!epochs) return undefined;
-      for (let index = epochs.length - 1; index >= 0; index--) {
-        const epochMilliseconds = epochs[index]!;
-        if (epochMilliseconds > toMs) continue;
-        const result = visit(epochMilliseconds);
-        if (result !== undefined) return result;
+      if (rankedSpan && !utc) {
+        const span = rankedSpan(period);
+        if (!span) return undefined;
+        if (resolver!.timeOfDayMayHitGap(slots, span[0] - MS_PER_DAY, span[1] + MS_PER_DAY)) return undefined;
+      }
+      const pattern = patternOf(period);
+      if (!pattern) return undefined;
+      const count = pattern.count;
+      if (count === 0) continue;
+
+      const baseDay = baseDayOf(period);
+      const dayOffsets = pattern.dayOffsets;
+      const firstWallMs = (baseDay + dayOffsets[0]!) * MS_PER_DAY + firstSlotOffset;
+      const lastWallMs = (baseDay + dayOffsets[dayOffsets.length - 1]!) * MS_PER_DAY + lastSlotOffset;
+      if (!isSafeTemporalEpochMilliseconds(firstWallMs) || !isSafeTemporalEpochMilliseconds(lastWallMs)) {
+        return undefined;
+      }
+
+      const constOffset = utc ? 0 : resolver!.wallSpanConstantOffsetMs(firstWallMs, lastWallMs);
+      const selected = pattern.selected;
+
+      if (!Number.isNaN(constOffset)) {
+        if (
+          !isSafeTemporalEpochMilliseconds(firstWallMs - constOffset) ||
+          !isSafeTemporalEpochMilliseconds(lastWallMs - constOffset)
+        ) {
+          return undefined;
+        }
+        if (firstWallMs - constOffset > toMs) continue;
+
+        if (count === 1) {
+          let epochMs: number;
+          if (!selected && slotCount === 1) {
+            epochMs = firstWallMs - constOffset;
+          } else {
+            const idx = selected ? selected[0]! : 0;
+            epochMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY +
+              slots.at(idx % slotCount) -
+              constOffset;
+          }
+          if (epochMs > toMs) continue;
+          if (epochMs < startMs) return null;
+          if (stopBeforeMs !== undefined && epochMs < stopBeforeMs) return epochMs;
+          if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          continue;
+        }
+
+        const targetWall = toMs + constOffset;
+        let lo = 0;
+        let hi = count;
+        if (!selected && slotCount === 1) {
+          const baseWall = baseDay * MS_PER_DAY + firstSlotOffset;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (baseWall + dayOffsets[mid]! * MS_PER_DAY > targetWall) hi = mid;
+            else lo = mid + 1;
+          }
+          for (let i = lo - 1; i >= 0; i--) {
+            const epochMs = baseWall + dayOffsets[i]! * MS_PER_DAY - constOffset;
+            if (epochMs < startMs) return null;
+            if (stopBeforeMs !== undefined && epochMs < stopBeforeMs) return epochMs;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          }
+        } else {
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const idx = selected ? selected[mid]! : mid;
+            const wallMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+            if (wallMs > targetWall) hi = mid;
+            else lo = mid + 1;
+          }
+          for (let i = lo - 1; i >= 0; i--) {
+            const idx = selected ? selected[i]! : i;
+            const epochMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY +
+              slots.at(idx % slotCount) -
+              constOffset;
+            if (epochMs < startMs) return null;
+            if (stopBeforeMs !== undefined && epochMs < stopBeforeMs) return epochMs;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
+          }
+        }
+        continue;
+      }
+
+      // Period straddles a DST transition: resolve element-by-element from end.
+      for (let i = count - 1; i >= 0; i--) {
+        const idx = selected ? selected[i]! : i;
+        const wallMs = (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = resolver!.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs) || !isSafeTemporalEpochMilliseconds(epochMs)) return undefined;
+        if (epochMs > toMs) continue;
+        if (epochMs < startMs) return null;
+        if (stopBeforeMs !== undefined && epochMs < stopBeforeMs) return epochMs;
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) return epochMs;
       }
     }
     return undefined;
@@ -5909,6 +8249,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const epochs: number[] = [];
     if (fromMs > toMs) return epochs;
     const budget = this.periodScanBudget(plan, 1, Infinity);
+    const hasExDate = Boolean(this.opts.exDate?.length);
 
     const step = plan.stepMilliseconds;
     if (step !== undefined) {
@@ -5918,21 +8259,125 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if ((toMs - first) / step >= budget) return null;
       for (let epochMilliseconds = first; epochMilliseconds <= toMs; epochMilliseconds += step) {
         if (!isSafeTemporalEpochMilliseconds(epochMilliseconds)) return null;
-        if (!this.isExcludedEpochMilliseconds(epochMilliseconds)) epochs.push(epochMilliseconds);
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMilliseconds)) epochs.push(epochMilliseconds);
       }
       return epochs;
     }
 
+    const patternOf = plan.patternForPeriod!;
+    const baseDayOf = plan.baseDayForPeriod!;
+    const rankedSpan = plan.rankedPeriodWallSpan;
     const utc = this.tzid === 'UTC';
+    const resolver = utc ? undefined : this.getZoneResolver();
+    const slots = this.timeSlots!;
+    const slotCount = slots.length;
+    const firstSlotOffset = slots.at(0);
+    const lastSlotOffset = slots.at(slotCount - 1);
+
     const firstPeriod = Math.max(0, plan.periodOfWall(utc ? fromMs : fromMs - MS_PER_DAY));
     const lastPeriod = plan.periodOfWall(utc ? toMs : toMs + MS_PER_DAY);
     if (lastPeriod - firstPeriod >= budget) return null;
+
     for (let period = firstPeriod; period <= lastPeriod; period++) {
-      const periodEpochs = this.resolvePeriodEpochs(plan, period);
-      if (!periodEpochs) return null;
-      for (const epochMilliseconds of periodEpochs) {
-        if (epochMilliseconds < fromMs || epochMilliseconds > toMs) continue;
-        if (!this.isExcludedEpochMilliseconds(epochMilliseconds)) epochs.push(epochMilliseconds);
+      if (rankedSpan && !utc) {
+        const span = rankedSpan(period);
+        if (!span) return null;
+        if (resolver!.timeOfDayMayHitGap(slots, span[0] - MS_PER_DAY, span[1] + MS_PER_DAY)) return null;
+      }
+      const pattern = patternOf(period);
+      if (!pattern) return null;
+      const count = pattern.count;
+      if (count === 0) continue;
+
+      const baseDay = baseDayOf(period);
+      const dayOffsets = pattern.dayOffsets;
+      const firstWallMs = (baseDay + dayOffsets[0]!) * MS_PER_DAY + firstSlotOffset;
+      const lastWallMs = (baseDay + dayOffsets[dayOffsets.length - 1]!) * MS_PER_DAY + lastSlotOffset;
+      if (!isSafeTemporalEpochMilliseconds(firstWallMs) || !isSafeTemporalEpochMilliseconds(lastWallMs)) {
+        return null;
+      }
+
+      const constOffset = utc ? 0 : resolver!.wallSpanConstantOffsetMs(firstWallMs, lastWallMs);
+      const selected = pattern.selected;
+
+      if (!Number.isNaN(constOffset)) {
+        if (
+          !isSafeTemporalEpochMilliseconds(firstWallMs - constOffset) ||
+          !isSafeTemporalEpochMilliseconds(lastWallMs - constOffset)
+        ) {
+          return null;
+        }
+        if (lastWallMs - constOffset < fromMs || firstWallMs - constOffset > toMs) continue;
+
+        if (count === 1) {
+          let epochMs: number;
+          if (!selected && slotCount === 1) {
+            epochMs = firstWallMs - constOffset;
+          } else {
+            const idx = selected ? selected[0]! : 0;
+            epochMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY +
+              slots.at(idx % slotCount) -
+              constOffset;
+          }
+          if (epochMs >= fromMs && epochMs <= toMs && (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs))) {
+            epochs.push(epochMs);
+          }
+          continue;
+        }
+
+        const fromWall = fromMs + constOffset;
+        const toWall = toMs + constOffset;
+        if (!selected && slotCount === 1) {
+          const baseWall = baseDay * MS_PER_DAY + firstSlotOffset;
+          let lo = 0;
+          if (firstWallMs < fromWall) {
+            let hi = count;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (baseWall + dayOffsets[mid]! * MS_PER_DAY >= fromWall) hi = mid;
+              else lo = mid + 1;
+            }
+          }
+          for (let i = lo; i < count; i++) {
+            const wallMs = baseWall + dayOffsets[i]! * MS_PER_DAY;
+            if (wallMs > toWall) break;
+            const epochMs = wallMs - constOffset;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) epochs.push(epochMs);
+          }
+        } else {
+          let lo = 0;
+          if (firstWallMs < fromWall) {
+            let hi = count;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              const idx = selected ? selected[mid]! : mid;
+              const wallMs =
+                (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+              if (wallMs >= fromWall) hi = mid;
+              else lo = mid + 1;
+            }
+          }
+          for (let i = lo; i < count; i++) {
+            const idx = selected ? selected[i]! : i;
+            const wallMs =
+              (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+            if (wallMs > toWall) break;
+            const epochMs = wallMs - constOffset;
+            if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) epochs.push(epochMs);
+          }
+        }
+        continue;
+      }
+
+      // Period straddles a DST transition: resolve element-by-element.
+      for (let i = 0; i < count; i++) {
+        const idx = selected ? selected[i]! : i;
+        const wallMs = (baseDay + dayOffsets[Math.floor(idx / slotCount)]!) * MS_PER_DAY + slots.at(idx % slotCount);
+        const epochMs = resolver!.resolveWallEpochMs(wallMs);
+        if (Number.isNaN(epochMs) || !isSafeTemporalEpochMilliseconds(epochMs)) return null;
+        if (epochMs < fromMs || epochMs > toMs) continue;
+        if (!hasExDate || !this.isExcludedEpochMilliseconds(epochMs)) epochs.push(epochMs);
       }
     }
     return epochs;
@@ -6006,7 +8451,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       lastMillisecondThrough(endEpochNanoseconds, !inclusive),
     );
     if (!ruleEpochs) return {handled: false};
-    const ruleDates = ruleEpochs.map((epochMilliseconds) => this.zdtFromEpochMs(epochMilliseconds));
+    const ruleDates = new Array<Temporal.ZonedDateTime>(ruleEpochs.length);
+    for (let i = 0; i < ruleEpochs.length; i++) {
+      ruleDates[i] = this.zdtFromEpochMs(ruleEpochs[i]!);
+    }
     if (!this.opts.rDate) return {handled: true, value: ruleDates};
 
     const rDates = this.getSortedRDates();
@@ -6222,13 +8670,83 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return candidate;
   }
 
+  private tryNumericNextEpochNs(targetEpochNanoseconds: bigint, inclusive: boolean): NumericQueryResult<bigint | null> {
+    const plan = this.getNumericQueryPlan();
+    if (!plan) return {handled: false};
+
+    let index = plan.lowerBound(targetEpochNanoseconds, !inclusive);
+    if (!this.opts.rDate && !this.opts.exDate) {
+      if (index >= plan.count) {
+        this.assertNumericCandidateReachable(this.numericExhaustionCandidate(plan));
+        return {handled: true, value: null};
+      }
+      const candidate = plan.select(index);
+      if (!candidate) return {handled: false};
+      this.assertNumericCandidateReachable(candidate);
+      return {handled: true, value: BigInt(candidate.epochMilliseconds) * NS_PER_MILLISECOND};
+    }
+
+    const rDates = this.getSortedRDates();
+    const rDate = rDates[this.numericRDateLowerBound(targetEpochNanoseconds, !inclusive)];
+
+    while (index < plan.count) {
+      const candidate = plan.select(index);
+      if (!candidate) return {handled: false};
+      const candidateEpochNanoseconds = BigInt(candidate.epochMilliseconds) * NS_PER_MILLISECOND;
+      this.assertNumericCandidateReachable(candidate);
+      if (rDate && rDate.epochNanoseconds < candidateEpochNanoseconds) {
+        return {handled: true, value: rDate.epochNanoseconds};
+      }
+      if (!this.isExcludedEpoch(candidateEpochNanoseconds)) {
+        return {handled: true, value: candidateEpochNanoseconds};
+      }
+      index += 1;
+    }
+
+    const exhaustionCandidate = this.numericExhaustionCandidate(plan);
+    this.assertNumericCandidateReachable(exhaustionCandidate);
+    return {handled: true, value: rDate ? rDate.epochNanoseconds : null};
+  }
+
+  private tryPeriodNextEpochNs(targetEpochNanoseconds: bigint, inclusive: boolean): NumericQueryResult<bigint | null> {
+    const plan = this.getPeriodQueryPlan();
+    if (!plan) return {handled: false};
+
+    const rDate = this.opts.rDate
+      ? this.getSortedRDates()[this.numericRDateLowerBound(targetEpochNanoseconds, !inclusive)]
+      : undefined;
+    const ruleEpoch = this.periodScanForward(
+      plan,
+      firstMillisecondFrom(targetEpochNanoseconds, !inclusive),
+      rDate ? lastMillisecondThrough(rDate.epochNanoseconds, false) : undefined,
+    );
+    if (ruleEpoch === undefined) return {handled: false};
+    if (rDate && (ruleEpoch === null || BigInt(ruleEpoch) * NS_PER_MILLISECOND > rDate.epochNanoseconds)) {
+      return {handled: true, value: rDate.epochNanoseconds};
+    }
+    return {handled: true, value: ruleEpoch === null ? null : BigInt(ruleEpoch) * NS_PER_MILLISECOND};
+  }
+
+  private nextEpochNanosecondsInternal(afterEpochNanoseconds: bigint, inc: boolean): bigint | null {
+    const numericResult = this.tryNumericNextEpochNs(afterEpochNanoseconds, inc);
+    if (numericResult.handled) {
+      return numericResult.value;
+    }
+    const periodResult = this.tryPeriodNextEpochNs(afterEpochNanoseconds, inc);
+    if (periodResult.handled) {
+      return periodResult.value;
+    }
+    const next = this.nextInternal(afterEpochNanoseconds, inc);
+    return next ? next.epochNanoseconds : null;
+  }
+
   /**
    * Convenience helper: true if the exact instant is an occurrence of the rule.
    * This checks full date-time equality (including time and time zone).
    */
   matches(date: DateFilter): boolean {
     const targetEpochNanoseconds = dateFilterEpochNanoseconds(date, 'date');
-    return this.nextInternal(targetEpochNanoseconds, true)?.epochNanoseconds === targetEpochNanoseconds;
+    return this.nextEpochNanosecondsInternal(targetEpochNanoseconds, true) === targetEpochNanoseconds;
   }
 
   /**
@@ -6236,10 +8754,70 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
    * in the rule's time zone. This ignores time-of-day granularity.
    */
   occursOn(date: TemporalPlainDateInput): boolean {
+    let year: number | undefined;
+    let month: number | undefined;
+    let day: number | undefined;
+
+    if (typeof date === 'string') {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        const y = Number(date.slice(0, 4));
+        const m = Number(date.slice(5, 7));
+        const d = Number(date.slice(8, 10));
+        if (m >= 1 && m <= 12 && d >= 1 && d <= this.daysInGregorianMonth(y, m)) {
+          year = y;
+          month = m;
+          day = d;
+        }
+      }
+    } else if (typeof date === 'object' && date !== null) {
+      const maybe = date as {year?: unknown; month?: unknown; day?: unknown; calendarId?: unknown};
+      if (
+        maybe.calendarId === 'iso8601' &&
+        typeof maybe.year === 'number' &&
+        typeof maybe.month === 'number' &&
+        typeof maybe.day === 'number' &&
+        Number.isInteger(maybe.year) &&
+        Number.isInteger(maybe.month) &&
+        Number.isInteger(maybe.day) &&
+        maybe.year > -271_820 &&
+        maybe.year < 275_759 &&
+        maybe.month >= 1 &&
+        maybe.month <= 12 &&
+        maybe.day >= 1 &&
+        maybe.day <= this.daysInGregorianMonth(maybe.year, maybe.month)
+      ) {
+        year = maybe.year;
+        month = maybe.month;
+        day = maybe.day;
+      }
+    }
+
+    if (year !== undefined) {
+      const epochDay = gregorianEpochDay(year, month!, day!);
+      const startWallMs = epochDay * MS_PER_DAY;
+      const endWallMs = (epochDay + 1) * MS_PER_DAY;
+      if (this.tzid === 'UTC') {
+        const startNs = BigInt(startWallMs) * NS_PER_MILLISECOND;
+        const endNs = BigInt(endWallMs) * NS_PER_MILLISECOND;
+        const occurrenceNs = this.nextEpochNanosecondsInternal(startNs, true);
+        return occurrenceNs !== null && occurrenceNs < endNs;
+      }
+      const resolver = this.getZoneResolver();
+      const startEpochMs = resolver.resolveWallEpochMs(startWallMs);
+      const endEpochMs = resolver.resolveWallEpochMs(endWallMs);
+      if (!Number.isNaN(startEpochMs) && !Number.isNaN(endEpochMs) && startEpochMs < endEpochMs) {
+        const startNs = BigInt(startEpochMs) * NS_PER_MILLISECOND;
+        const endNs = BigInt(endEpochMs) * NS_PER_MILLISECOND;
+        const occurrenceNs = this.nextEpochNanosecondsInternal(startNs, true);
+        return occurrenceNs !== null && occurrenceNs < endNs;
+      }
+    }
+
+    const midnight = getMidnightPlainTime();
     const plainDate = Temporal.PlainDate.from(date.toString());
     const startOfDay = plainDate.toZonedDateTime({
       timeZone: this.tzid,
-      plainTime: Temporal.PlainTime.from('00:00'),
+      plainTime: midnight,
     });
     // A whole date can be absent, and a midnight gap can shorten the day.
     // Resolve both nominal boundaries independently instead of carrying a
@@ -6247,10 +8825,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!startOfDay.toPlainDate().equals(plainDate)) return false;
     const nextDay = plainDate.add({days: 1}).toZonedDateTime({
       timeZone: this.tzid,
-      plainTime: Temporal.PlainTime.from('00:00'),
+      plainTime: midnight,
     });
-    const occurrence = this.nextInternal(startOfDay.epochNanoseconds, true);
-    return occurrence !== null && occurrence.epochNanoseconds < nextDay.epochNanoseconds;
+    const occurrenceNs = this.nextEpochNanosecondsInternal(startOfDay.epochNanoseconds, true);
+    return occurrenceNs !== null && occurrenceNs < nextDay.epochNanoseconds;
   }
 
   private nextInternal(afterEpochNanoseconds: bigint, inc: boolean): Temporal.ZonedDateTime | null {
@@ -6264,19 +8842,27 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     let result: Temporal.ZonedDateTime | null = null;
+    const skipBelowMs =
+      !this.includeDtstart && !this.opts.rDate && !this.opts.exDate
+        ? firstMillisecondFrom(afterEpochNanoseconds, !inc)
+        : undefined;
     const scanFrom = (rule: RRuleTemporal<TOutput>) => {
-      rule.allInternal((occ) => {
-        const ok = inc ? occ.epochNanoseconds >= afterEpochNanoseconds : occ.epochNanoseconds > afterEpochNanoseconds;
-        if (ok) {
-          // Keep the minimum defensively; recurrence-set iterators emit in
-          // chronological order, so this is normally the first match.
-          if (!result || occ.epochNanoseconds < result.epochNanoseconds) {
-            result = occ;
+      rule.allInternal(
+        (occ) => {
+          const ok = inc ? occ.epochNanoseconds >= afterEpochNanoseconds : occ.epochNanoseconds > afterEpochNanoseconds;
+          if (ok) {
+            // Keep the minimum defensively; recurrence-set iterators emit in
+            // chronological order, so this is normally the first match.
+            if (!result || occ.epochNanoseconds < result.epochNanoseconds) {
+              result = occ;
+            }
+            return false;
           }
-          return false;
-        }
-        return true;
-      });
+          return true;
+        },
+        undefined,
+        skipBelowMs,
+      );
     };
 
     // COUNT rules must enumerate from the true DTSTART (the occurrence set

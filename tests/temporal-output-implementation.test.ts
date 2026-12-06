@@ -127,4 +127,40 @@ describe('explicit Temporal output implementation', () => {
     expect(rule.all().every((date) => date instanceof JsTemporal.ZonedDateTime)).toBe(true);
     expect(fromCalls).toBe(3);
   });
+
+  test.each(['MONTHLY', 'YEARLY'] as const)('preserves generated calendars in bulk %s RSCALE output', (freq) => {
+    const options = {
+      freq,
+      count: 3,
+      rscale: 'HEBREW' as const,
+      dtstart: dtstart.withCalendar('hebrew'),
+      temporal: JsTemporal,
+    };
+    const bulk = new RRuleTemporal(options).all();
+    const streamed = new RRuleTemporal(options).all(() => true);
+    expect(bulk.map((date) => date.calendarId)).toEqual(['iso8601', 'iso8601', 'iso8601']);
+    expect(bulk.map(String)).toEqual(streamed.map(String));
+  });
+
+  test.each(['DAILY', 'HOURLY'] as const)('uses from(string) when a later %s construction fails', (freq) => {
+    const converted: string[] = [];
+    class SeedConstructor {
+      constructor(ns: bigint, zone: string, calendar: string) {
+        if (ns !== dtstart.epochNanoseconds) throw new RangeError('unsupported constructor input');
+        return new JsTemporal.ZonedDateTime(ns, zone, calendar);
+      }
+      static from(value: string) {
+        converted.push(value);
+        return JsTemporal.ZonedDateTime.from(value);
+      }
+    }
+    const options = {freq, count: 3, dtstart};
+    const expected = new RRuleTemporal(options).all().map(String);
+    const rule = new RRuleTemporal({...options, temporal: {ZonedDateTime: SeedConstructor}});
+    expect(rule.all().map(String)).toEqual(expected);
+    expect(converted).toEqual(expected.slice(1));
+    expect(rule.all().map(String)).toEqual(expected);
+    expect(converted).toHaveLength(2);
+  });
+
 });
