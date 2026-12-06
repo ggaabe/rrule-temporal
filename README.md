@@ -326,37 +326,37 @@ Notes
 Measured December 6, 2026 on an Apple M2 Max with Node 26.14.0, native Temporal, and RRule.js (`rrule@2.8.1`).
 Each operation expands one pre-parsed rule with `all()` and returns every occurrence. Both libraries have result caching disabled.
 The benchmark checks that every occurrence has the same epoch millisecond in both libraries before timing and uses UTC as the process time zone.
-The measured production build is [commit 52576fe](https://github.com/ggaabe/rrule-temporal/commit/52576fea4c01851bbb0bcdf73c789e4d9b10eae7).
+The measured production build is [commit 5b35599](https://github.com/ggaabe/rrule-temporal/commit/5b35599ee94758cdfccbb45d9edd09027a91ec7c).
 
 Throughput is the median of seven 250 ms samples per library after a 250 ms warmup. The harness alternates which library runs first.
 Higher ops/s means more complete expansions per second. Speedup uses the unrounded medians.
 
 | Rule | Time zone | rrule-temporal ops/s | RRule.js ops/s | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| 8 weekly occurrences | UTC | 278,282 | 64,384 | 4.32× |
-| 8 weekly occurrences | America/Chicago | 190,678 | 1,444 | 132.06× |
-| 30 daily occurrences | UTC | 90,873 | 20,769 | 4.38× |
-| 30 daily occurrences | America/Chicago | 54,900 | 385 | 142.48× |
-| 520 weekdays | UTC | 5,258 | 863 | 6.09× |
-| 520 weekdays | America/Chicago | 3,176 | 21.9 | 145.34× |
-| 1,000 daily time-slot occurrences | UTC | 2,787 | 1,780 | 1.57× |
-| 1,000 daily time-slot occurrences | America/Chicago | 1,447 | 12.7 | 114.26× |
-| 720 hourly occurrences | UTC | 3,954 | 802 | 4.93× |
-| 720 hourly occurrences | America/Chicago | 2,356 | 16.5 | 142.69× |
-| 1,440 minutely occurrences | UTC | 1,955 | 424 | 4.61× |
-| 1,440 minutely occurrences | America/Chicago | 1,147 | 8.0 | 142.76× |
-| 3,600 secondly occurrences | UTC | 780 | 167 | 4.67× |
-| 3,600 secondly occurrences | America/Chicago | 464 | 3.3 | 139.55× |
-| 780 Mon/Wed/Fri occurrences | UTC | 3,534 | 1,505 | 2.35× |
-| 780 Mon/Wed/Fri occurrences | America/Chicago | 1,983 | 16.4 | 120.55× |
-| 1,000 weekly time-slot occurrences | UTC | 2,782 | 1,958 | 1.42× |
-| 1,000 weekly time-slot occurrences | America/Chicago | 1,386 | 13.0 | 106.41× |
-| 240 monthly last weekdays | UTC | 10,174 | 1,335 | 7.62× |
-| 240 monthly last weekdays | America/Chicago | 5,761 | 47.3 | 121.73× |
-| 480 monthly first and last weekdays | UTC | 5,471 | 1,438 | 3.80× |
-| 480 monthly first and last weekdays | America/Chicago | 3,077 | 24.9 | 123.48× |
-| 100 annual last weekdays | UTC | 17,939 | 1,558 | 11.52× |
-| 100 annual last weekdays | America/Chicago | 11,021 | 116 | 95.17× |
+| 8 weekly occurrences | UTC | 266,229 | 62,754 | 4.24× |
+| 8 weekly occurrences | America/Chicago | 186,098 | 1,459 | 127.59× |
+| 30 daily occurrences | UTC | 88,546 | 20,429 | 4.33× |
+| 30 daily occurrences | America/Chicago | 53,827 | 381 | 141.35× |
+| 520 weekdays | UTC | 5,088 | 846 | 6.02× |
+| 520 weekdays | America/Chicago | 3,097 | 22.2 | 139.39× |
+| 1,000 daily time-slot occurrences | UTC | 2,694 | 1,679 | 1.60× |
+| 1,000 daily time-slot occurrences | America/Chicago | 1,393 | 12.8 | 108.98× |
+| 720 hourly occurrences | UTC | 3,850 | 807 | 4.77× |
+| 720 hourly occurrences | America/Chicago | 2,262 | 16.3 | 138.92× |
+| 1,440 minutely occurrences | UTC | 1,915 | 397 | 4.83× |
+| 1,440 minutely occurrences | America/Chicago | 1,132 | 8.2 | 138.07× |
+| 3,600 secondly occurrences | UTC | 777 | 158 | 4.93× |
+| 3,600 secondly occurrences | America/Chicago | 458 | 3.3 | 137.86× |
+| 780 Mon/Wed/Fri occurrences | UTC | 3,463 | 1,470 | 2.36× |
+| 780 Mon/Wed/Fri occurrences | America/Chicago | 1,826 | 16.7 | 109.23× |
+| 1,000 weekly time-slot occurrences | UTC | 2,702 | 1,926 | 1.40× |
+| 1,000 weekly time-slot occurrences | America/Chicago | 1,407 | 13.4 | 105.14× |
+| 240 monthly last weekdays | UTC | 9,811 | 1,094 | 8.97× |
+| 240 monthly last weekdays | America/Chicago | 5,632 | 46.9 | 119.95× |
+| 480 monthly first and last weekdays | UTC | 5,251 | 1,446 | 3.63× |
+| 480 monthly first and last weekdays | America/Chicago | 3,026 | 25.6 | 118.25× |
+| 100 annual last weekdays | UTC | 17,041 | 1,517 | 11.23× |
+| 100 annual last weekdays | America/Chicago | 10,282 | 112 | 92.14× |
 
 To reproduce on Node 26.14.0, run these commands from the repository root.
 
@@ -366,7 +366,7 @@ npm ci --prefix benchmarks
 npm --prefix benchmarks run benchmark:rrulejs -- --samples=7 --warmup-ms=250 --sample-ms=250
 ```
 
-The benchmark directory also covers cached calls, first-query latency, memory use, and previous releases. [Benchmark details](benchmarks/README.md)
+Pull requests also compare startup, retained heap, scheduler polling, and calendar queries against the base commit on Node 24 and 26. [PR performance checks and reproduction instructions](benchmarks/README.md#checking-a-pr-against-its-base)
 
 ## Further examples
 

@@ -87,6 +87,16 @@ async function measureRules(Rule) {
     measure(cache ? 'dailyCached' : 'dailyAll', () => rule.all(), days);
   }
 
+  const monthEnds = findScenario('monthly_last_weekday_240');
+  const monthly = new Rule({rruleString: monthEnds.buildIcs('UTC'), cache: false});
+  const weekdays = Array.from({length: monthEnds.expectedCount}, (_, i) => {
+    const last = new Date(Date.UTC(2023, 2 + i, 0, 23, 59));
+    const day = last.getUTCDay();
+    if (day === 0 || day === 6) last.setUTCDate(last.getUTCDate() - (day === 0 ? 2 : 1));
+    return last.getTime();
+  });
+  measure('monthlyLastWeekday', () => monthly.all(), weekdays);
+
   // pg-boss anchors bare rules on 1970-01-01 and rebuilds one for each poll.
   // Its public window excludes the lower bound and includes the upper bound.
   function poll(expression, zone, until) {

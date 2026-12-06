@@ -6,6 +6,7 @@ export const budgets = {
   importCjs: {label: 'Fresh CJS require', ...startup},
   dailyAll: {label: 'Daily × 30, uncached all', ...query},
   dailyCached: {label: 'Daily × 30, cached all', ...query, absolute: 0.05},
+  monthlyLastWeekday: {label: 'Monthly last weekday × 240', ...query},
   pollEmpty: {label: 'Daily UTC, empty poll', ...query},
   pollDue: {label: 'Daily UTC, due poll', ...query},
   pollWeeklyEmpty: {label: 'Weekly Chicago, empty poll', ...query},

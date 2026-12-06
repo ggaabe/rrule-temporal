@@ -22,7 +22,7 @@ then run this command from the candidate checkout with the desired Node binary.
 node benchmarks/pr-compare.mjs --baseline ../rrule-temporal-base --json performance.json
 ```
 
-The check covers fresh ESM and CJS loads, cached and uncached daily expansion,
+The check covers fresh ESM and CJS loads, cached and uncached daily expansion, monthly last weekdays,
 empty and due 60-second scheduler polls, month queries across a DST change,
 a distant next occurrence, and retained heap per live COUNT-limited weekly
 rule after its first query. The polling cases use pg-boss's strict constructor,
