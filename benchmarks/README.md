@@ -12,6 +12,47 @@ speed versus `rrule-temporal`.
 
 The Node 26 head-to-head with RRule.js verifies every returned instant before timing uncached expansion. [Results and reproduction command](../README.md#benchmarks)
 
+## Checking a PR against its base
+
+PR Checks builds both commits on the same runner and compares their public package
+entry points on Node 24 and 26. To reproduce it, run `npm ci` in each checkout,
+then run this command from the candidate checkout with the desired Node binary.
+
+```bash
+node benchmarks/pr-compare.mjs --baseline ../rrule-temporal-base --json performance.json
+```
+
+The check covers fresh ESM and CJS loads, cached and uncached daily expansion,
+empty and due 60-second scheduler polls, month queries across a DST change,
+a distant next occurrence, and retained heap per live COUNT-limited weekly
+rule after its first query. The polling cases use pg-boss's strict constructor,
+1970 anchor, and window boundaries. The measurements exclude the database and
+pg-boss's own parsing. The heap measurement retains 3,500 rules across forced GC.
+Each query checks its expected instants and zone before timing.
+
+| Measurement | Relative allowance | Absolute allowance |
+| --- | ---: | ---: |
+| Warm queries and uncached expansion | 10% | 1 µs/call |
+| Cached daily expansion | 10% | 0.05 µs/call |
+| Cold ESM import or CJS require | 15% | 1 ms/process |
+| Retained heap | 15% | 512 bytes/live rule |
+
+The allowances apply to each workload separately. Both limits must be crossed
+to signal a slowdown. Each round runs six triples of fresh processes in all six
+orders, comparing the PR and a second copy of the base with the same baseline
+sample. Warm measurements use the median of three timed blocks after warm-up.
+A budget crossing or a same-build difference exceeding both limits triggers a
+second round in reverse order. Two crossings larger than twice the typical
+same-build variation fail the check. Two suspect rounds with ambiguous timing
+also fail as inconclusive. A one-round signal is reported in the job summary.
+
+The summary shows every workload, including costs within budget. The JSON
+artifact records the revisions, runtime, budgets and raw samples. A proposed
+trade-off that exceeds a budget needs an explicit change to that budget and
+evidence from the affected workload. Correctness failures always fail the job.
+
+## Cross-library benchmarks
+
 Included scenarios:
 
 - `30 daily occurrences`
