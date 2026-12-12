@@ -2432,6 +2432,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         bySetPos?.reduce((nearest, position) => Math.min(nearest, Math.abs(position)), Infinity) ?? 1;
       let never = true;
       if (
+        // Integer patterns omit invalid dates and cannot rule out a match after SKIP.
+        !this.monthDaysWithSkip &&
         !(byWeekNo && this.hasOrdinalByDay) &&
         !byMonth?.some((v) => typeof v !== 'number') &&
         this.timeSlots?.length
@@ -4460,15 +4462,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return out;
   }
 
-  private generateMonthlyOccurrenceDays(sample: Temporal.PlainDate): number[] {
-    const {byDay, byMonth, byMonthDay} = this.opts;
-    if (byMonth && !byMonth.includes(sample.month)) return [];
-    if (!byDay && !byMonthDay) return [sample.day];
-    const monthStart = sample.day === 1 ? sample : sample.with({day: 1});
-    const lastDay = monthStart.add({months: 1}).subtract({days: 1}).day;
-    return this.expandedMonthDays(lastDay, byDay ? monthStart.dayOfWeek : 1);
-  }
-
   private isGregorianLeapYear(year: number): boolean {
     return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   }
@@ -6305,39 +6298,78 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return this.applyCountLimitAndMergeRDates(dates, iterator);
     }
 
-    let monthCursor = start.toPlainDate().with({day: 1});
+    let monthCursor: Temporal.PlainDate | undefined = start.toPlainDate().with({day: 1});
+    const untilDate = this.opts.until?.withTimeZone(start.timeZoneId).withCalendar(start.calendarId).toPlainDate();
+    const emit = (candidate: Temporal.ZonedDateTime) =>
+      this.processOccurrence(candidate, dates, start, iterator, undefined, work);
 
-    while (true) {
+    // Adjacent months can select different times on a shared date. Without
+    // BYSETPOS they select identical times, which processOccurrence deduplicates.
+    const mergeTimes =
+      this.opts.bySetPos && this.opts.interval === 1 && this.monthDaysWithSkip && !this.hasSingleExpandedTimeSlot();
+    let pending: Temporal.ZonedDateTime[] = [];
+    let monthDates: Temporal.PlainDate[] | undefined;
+    const visit = mergeTimes
+      ? (candidate: Temporal.ZonedDateTime) => {
+          pending.push(candidate);
+          return true;
+        }
+      : emit;
+
+    while (monthCursor) {
       if (++iterationCount > this.maxIterations) {
         throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
       }
 
-      const visit = (candidate: Temporal.ZonedDateTime) =>
-        this.processOccurrence(candidate, dates, start, iterator, undefined, work);
       const completed =
         this.visitUtcPeriodCandidates(monthCursor, visit, queryLowerBound ?? start, this.opts.until, work) ??
         this.visitPeriodCandidates(
-          this.generateMonthlyDateCandidates(monthCursor),
+          monthDates ?? this.generateMonthlyDateCandidates(monthCursor),
           visit,
           queryLowerBound ?? start,
           this.opts.until,
           work,
         );
       if (!completed) break;
-      try {
-        monthCursor = monthCursor.add({months: this.opts.interval!});
-      } catch {
-        break;
-      }
-      if (this.opts.until) {
-        const localUntil = this.opts.until.withTimeZone(start.timeZoneId).withCalendar(start.calendarId);
-        if (monthCursor.year * 12 + monthCursor.month > localUntil.year * 12 + localUntil.month) {
-          break;
+      monthCursor = this.nextMonthlyPeriod(monthCursor, untilDate);
+      monthDates = undefined;
+      if (pending.length) {
+        // Rank each month separately, then hold only the shared day for the
+        // next month so COUNT and streaming queries see chronological instants.
+        const selected = sortedUniqueDates(pending);
+        pending = [];
+        const last = selected[selected.length - 1]!.toPlainDate();
+        if (monthCursor) monthDates = this.generateMonthlyDateCandidates(monthCursor);
+        const shared = monthDates?.some((date) => date.equals(last));
+        for (const candidate of selected) {
+          if (shared && candidate.toPlainDate().equals(last)) pending.push(candidate);
+          else if (!emit(candidate)) return this.applyCountLimitAndMergeRDates(dates, iterator);
         }
       }
     }
 
     return this.applyCountLimitAndMergeRDates(dates, iterator);
+  }
+
+  private nextMonthlyPeriod(month: Temporal.PlainDate, until?: Temporal.PlainDate): Temporal.PlainDate | undefined {
+    let next: Temporal.PlainDate;
+    try {
+      next = month.add({months: this.opts.interval!});
+    } catch {
+      return undefined;
+    }
+    if (!until || Temporal.PlainDate.compare(next, until) <= 0) return next;
+
+    // A negative BYMONTHDAY can move onto the last day of the previous month.
+    if (
+      this.opts.skip === 'BACKWARD' &&
+      this.monthDaysWithSkip &&
+      next.subtract({days: 1}).equals(until) &&
+      this.generateMonthlyDateCandidates(next).some((date) => date.equals(until))
+    ) {
+      return next;
+    }
+    return undefined;
   }
 
   private _allWeekly(
@@ -7237,7 +7269,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           } catch {
             continue;
           }
-          const date = this.applySkipForDay(start.calendarId, cursor.year, monthStart, start.day);
+          const date = this.applySkipForDay(monthStart, start.day);
           if (date) candidates.push(date);
         }
       }
@@ -9155,18 +9187,33 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return dates.map((d) => this.formatIcsDateTime(d));
   }
 
-  /**
-   * Resolve the calendar dates selected within a month without expanding any
-   * time BY-parts. This keeps the intermediate set bounded to calendar scale.
-   */
+  /** Only expanded month days can be invalid. BYWEEKNO and BYYEARDAY already supply actual dates. */
+  private get monthDaysWithSkip(): number[] | undefined {
+    const {freq, rscale, skip, byMonthDay, byWeekNo, byYearDay} = this.opts;
+    if (!rscale || skip === 'OMIT' || byWeekNo || byYearDay) return undefined;
+    return freq === 'MONTHLY' || freq === 'YEARLY' ? byMonthDay : undefined;
+  }
+
+  /** Resolve calendar dates within a source month before expanding times or applying BYSETPOS. */
   private generateMonthlyDateCandidates(sample: Temporal.PlainDate): Temporal.PlainDate[] {
+    const {byDay, byMonth, byMonthDay} = this.opts;
+    if (!byDay && !byMonthDay) return [sample];
+    if (byMonth && !byMonth.includes(sample.month)) return [];
     const monthStart = sample.day === 1 ? sample : sample.with({day: 1});
-    if (!this.opts.byDay && !this.opts.byMonthDay) {
-      return [sample];
+    const days = this.monthDaysWithSkip;
+    if (days) {
+      // RFC 7529 §4.1: BYMONTH selects the source month, then BYDAY tests
+      // each resolved date, even when SKIP moved it into another month.
+      const dates: Temporal.PlainDate[] = [];
+      for (const day of days) {
+        const date = this.applySkipForDay(monthStart, day);
+        if (date && this.matchesPeriodByDay(date)) dates.push(date);
+      }
+      return dates;
     }
 
-    const finalDays = this.generateMonthlyOccurrenceDays(monthStart);
-    if (finalDays.length === 0) return [];
+    const lastDay = monthStart.add({months: 1}).subtract({days: 1}).day;
+    const finalDays = this.expandedMonthDays(lastDay, byDay ? monthStart.dayOfWeek : 1);
     return finalDays.map((day) => monthStart.with({day}));
   }
 
@@ -9193,7 +9240,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
     let occs: Temporal.PlainDate[] = [];
 
-    const hasOrdinalByDay = this.opts.byDay && this.opts.byDay.some((t) => /^[+-]?\d/.test(t));
     // BYDAY and BYMONTHDAY limit the days only in the YEARLY shapes RFC 5545 allows. BYWEEKNO
     // adds its own days, and a WEEKLY rule that gets here for its BYYEARDAY or BYWEEKNO is
     // outside the RFC, so both keep the reading they had.
@@ -9205,7 +9251,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       this.opts.freq === 'YEARLY' &&
       Boolean(this.opts.byWeekNo) &&
       Boolean(this.opts.byMonthDay || this.opts.byYearDay);
-    if (hasOrdinalByDay && !this.opts.byMonth && !limitYearDays) {
+    if (this.hasOrdinalByDay && !this.opts.byMonth && !limitYearDays && !this.monthDaysWithSkip) {
       // nth weekday of year
       const dayMap = weekdayToIsoDay;
       for (const tok of this.opts.byDay!) {
@@ -9240,30 +9286,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         if (this.opts.byMonthDay) occs = occs.filter((dt) => this.matchesByMonthDay(dt));
       }
     } else if (!this.opts.byYearDay && !this.opts.byWeekNo) {
-      // Build per-month then apply RFC 7529 SKIP if RSCALE present and BYMONTHDAY invalid
-      occs = [];
       for (const m of months) {
         const monthSample = sample.with({month: m, day: 1});
-        const monthOccs = this.generateMonthlyDateCandidates(monthSample);
-        if (monthOccs.length === 0 && this.opts.rscale && this.opts.byMonthDay && this.opts.byMonthDay.length > 0) {
-          // SKIP for invalid day-of-month (e.g., Feb 29 on non-leap years)
-          const lastDay = monthSample.add({months: 1}).subtract({days: 1}).day;
-          const target = this.opts.byMonthDay[0]!; // assume single DOM for this case
-          const absTarget = target > 0 ? target : lastDay + target + 1;
-          if (absTarget > lastDay || absTarget <= 0) {
-            const skip = this.opts.skip || 'OMIT';
-            if (skip === 'BACKWARD') {
-              occs.push(monthSample.with({day: lastDay}));
-            } else if (skip === 'FORWARD') {
-              const nextMonth = monthSample.add({months: 1}).with({day: 1});
-              occs.push(nextMonth);
-            } else {
-              // OMIT -> no date added
-            }
-          }
-        } else {
-          occs.push(...monthOccs);
-        }
+        occs.push(...this.generateMonthlyDateCandidates(monthSample));
       }
     }
 
@@ -9278,7 +9303,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
             : sample.with({month: 1, day: 1}).add({days: dayNum - 1});
         if (
           (!this.opts.byMonth || this.opts.byMonth!.includes(dt.month)) &&
-          (!limitYearDays || (this.matchesByMonthDay(dt) && this.matchesYearlyByDay(dt)))
+          (!limitYearDays || (this.matchesByMonthDay(dt) && this.matchesPeriodByDay(dt)))
         ) {
           occs.push(dt);
         }
@@ -9306,17 +9331,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   /**
-   * BYDAY as a limit on a date of a YEARLY rule. An ordinal weekday counts
-   * within the month when BYMONTH is given and within the year otherwise,
-   * the same way the weekdays are generated.
+   * Ordinal weekdays count within the month for MONTHLY and YEARLY with
+   * BYMONTH, and within the whole year for YEARLY without BYMONTH.
    */
-  private matchesYearlyByDay(date: Temporal.PlainDate): boolean {
+  private matchesPeriodByDay(date: Temporal.PlainDate): boolean {
     if (!this.opts.byDay) return true;
+    const withinMonth = this.opts.freq === 'MONTHLY' || !!this.opts.byMonth;
     for (const token of this.parsedByDayTokens ?? []) {
       if (date.dayOfWeek !== token.isoDay) continue;
       if (token.ord === 0) return true;
-      const position = this.opts.byMonth ? date.day : date.dayOfYear;
-      const length = this.opts.byMonth ? date.daysInMonth : date.daysInYear;
+      const position = withinMonth ? date.day : date.dayOfYear;
+      const length = withinMonth ? date.daysInMonth : date.daysInYear;
       const nth = token.ord > 0 ? Math.ceil(position / 7) : -Math.ceil((length - position + 1) / 7);
       if (nth === token.ord) return true;
     }
@@ -9671,10 +9696,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return Math.floor(diffDays / 7) + 1;
   }
 
-  private lastDayOfMonth(pd: Temporal.PlainDate): number {
-    return pd.with({day: 1}).add({months: 1}).subtract({days: 1}).day;
-  }
-
   /** Convert an ambient ZonedDateTime into polyfill space for RSCALE math. */
   private toRscaleZdt(zdt: Temporal.ZonedDateTime): Temporal.ZonedDateTime {
     return PolyfillTemporal.ZonedDateTime.from(zdt.toString());
@@ -9748,33 +9769,23 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     );
   }
 
-  private applySkipForDay(
-    calId: string,
-    year: number,
-    monthStart: Temporal.PlainDate,
-    targetDay: number,
-  ): Temporal.PlainDate | null {
-    const last = this.lastDayOfMonth(monthStart);
-    const skip = this.opts.skip || 'OMIT';
+  private applySkipForDay(monthStart: Temporal.PlainDate, day: number): Temporal.PlainDate | null {
+    const last = monthStart.daysInMonth;
+    const targetDay = day > 0 ? day : last + day + 1;
     if (targetDay >= 1 && targetDay <= last) {
       return monthStart.with({day: targetDay});
     }
-    if (skip === 'BACKWARD') {
-      return monthStart.with({day: last});
+    // A negative day can fall before the first, a positive day after the last.
+    if (this.opts.skip === 'BACKWARD') {
+      return targetDay < 1 ? monthStart.subtract({days: 1}) : monthStart.with({day: last});
     }
-    if (skip === 'FORWARD') {
-      // first day of next month
-      const nextMonthStart = monthStart.add({months: 1});
-      return nextMonthStart.with({day: 1});
+    if (this.opts.skip === 'FORWARD') {
+      return targetDay < 1 ? monthStart : monthStart.add({months: 1});
     }
     return null; // OMIT
   }
 
-  private generateMonthlyOccurrencesRscale(
-    calId: string,
-    year: number,
-    monthStart: Temporal.PlainDate,
-  ): Temporal.PlainDate[] {
+  private generateMonthlyOccurrencesRscale(calId: string, monthStart: Temporal.PlainDate): Temporal.PlainDate[] {
     const occs: Temporal.PlainDate[] = [];
     const byMonthDay = this.opts.byMonthDay;
     const byDay = this.opts.byDay;
@@ -9782,7 +9793,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     // If no BYDAY/BYMONTHDAY, default to DTSTART's day in this calendar
     if (!byDay && !byMonthDay) {
       const targetDay = this.toRscaleZdt(this.originalDtstart).withCalendar(calId).day;
-      const pd = this.applySkipForDay(calId, year, monthStart, targetDay);
+      const pd = this.applySkipForDay(monthStart, targetDay);
       if (pd) occs.push(this.rscaleDate(pd));
       return occs;
     }
@@ -9792,13 +9803,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     };
 
     // BYMONTHDAY handling first
-    const last = this.lastDayOfMonth(monthStart);
-    const resolveDay = (d: number) => (d > 0 ? d : last + d + 1);
-
     if (byMonthDay && byMonthDay.length > 0) {
-      for (const raw of byMonthDay) {
-        const dayNum = resolveDay(raw);
-        const pd = this.applySkipForDay(calId, year, monthStart, dayNum);
+      for (const day of byMonthDay) {
+        const pd = this.applySkipForDay(monthStart, day);
         if (pd) addZ(pd);
       }
     }
@@ -9918,14 +9925,14 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           // Resolve the inherited month and day independently. Constraining
           // Temporal construction would bypass SKIP=OMIT and move anniversaries.
           const monthStart = this.rscaleMonth(calId, tgtYear, seed.monthCode, months);
-          const pd = monthStart ? this.applySkipForDay(calId, tgtYear, monthStart, seed.day) : null;
+          const pd = monthStart ? this.applySkipForDay(monthStart, seed.day) : null;
           if (pd) occs.push(this.rscaleDate(pd));
         } else {
           for (const token of monthsTokens) {
             const monthCode =
               typeof token === 'number' ? `M${this.pad2(token)}` : `M${this.pad2(parseInt(token, 10))}L`;
             const monthStart = this.rscaleMonth(calId, tgtYear, monthCode, months);
-            if (monthStart) occs.push(...this.generateMonthlyOccurrencesRscale(calId, tgtYear, monthStart));
+            if (monthStart) occs.push(...this.generateMonthlyOccurrencesRscale(calId, monthStart));
           }
         }
 
@@ -10021,7 +10028,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         if (++iterationCount > this.maxIterations) {
           throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
         }
-        const year = cursor.year;
         const monthStart = cursor;
 
         // BYMONTH filter if provided
@@ -10031,7 +10037,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           proceed = monthsTokens.some((tok) => this.monthMatchesToken(monthStart.monthCode, tok));
         }
         if (proceed) {
-          const occs = this.generateMonthlyOccurrencesRscale(calId, year, monthStart);
+          const occs = this.generateMonthlyOccurrencesRscale(calId, monthStart);
           const completed = this.visitPeriodCandidates(
             occs,
             (candidate) => this.processOccurrence(candidate, dates, start, iterator, undefined, work),
