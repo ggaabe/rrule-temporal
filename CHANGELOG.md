@@ -1,7 +1,16 @@
 # Changelog
 
-## 2.3.2 (2026-12-12)
+## 2.3.2 (2026-12-14)
 
+- Fixed yearly rules with `BYWEEKNO` losing matching dates in early January
+  when the rule or a query starts in the new year
+  ([#173](https://github.com/ggaabe/rrule-temporal/issues/173)). For example,
+  January 1, 2027 is a Friday in week 53 of 2026. `next()`, `between()`,
+  `matches()` and `occursOn()` now agree with `all()` on that date.
+- With `BYWEEKNO`, `INTERVAL` and `BYSETPOS` now use the calendar year of
+  each matching date. Starting January 2, 2024, Tuesdays in week 1 every
+  other year include December 31, 2024 and skip December 30, 2025.
+  Thanks to @lo5 for the report.
 - Fixed monthly and yearly rules with `RSCALE` and an explicit `BYMONTHDAY`
   ([#170](https://github.com/ggaabe/rrule-temporal/issues/170)).
   `SKIP` now adjusts each invalid day before `BYDAY` and `BYSETPOS`. For example,
