@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.3.2 (2026-12-14)
+
+- Fixed yearly rules with `BYWEEKNO` losing matching dates in early January
+  when the rule or a query starts in the new year
+  ([#173](https://github.com/ggaabe/rrule-temporal/issues/173)). For example,
+  January 1, 2027 is a Friday in week 53 of 2026. `next()`, `between()`,
+  `matches()` and `occursOn()` now agree with `all()` on that date.
+- With `BYWEEKNO`, `INTERVAL` and `BYSETPOS` now use the calendar year of
+  each matching date. Starting January 2, 2024, Tuesdays in week 1 every
+  other year include December 31, 2024 and skip December 30, 2025.
+  Thanks to @lo5 for the report.
+- Fixed monthly and yearly rules with `RSCALE` and an explicit `BYMONTHDAY`
+  ([#170](https://github.com/ggaabe/rrule-temporal/issues/170)).
+  `SKIP` now adjusts each invalid day before `BYDAY` and `BYSETPOS`. For example,
+  `BYMONTHDAY=31,15` with `SKIP=BACKWARD` yields April 15 and 30. In April,
+  `-31` moves back to March 31 or forward to April 1. Thanks to @lo5 for
+  the report.
+- Fixed ordering when adjacent months select different times on the same
+  date. `COUNT` and iterators see the earlier time first. Dates shifted back
+  onto `UNTIL` or the end of an inclusive `between()` window are included.
+- Sped up Gregorian calendar queries and time zone calculations
+  ([#169](https://github.com/ggaabe/rrule-temporal/pull/169)). Across 11
+  runtimes, finding yearly last weekdays was 4.31–8.90× faster than 2.3.1.
+  On Node 24, a Chicago `occursOn()` query fell from 13.03 µs to 0.29 µs.
+  Expanding 30 daily dates in UTC stayed close to 2.3.1 at 0.98–1.03×.
+- The gzipped ESM build measured in #169 grew from 51.3 to 61.4 kB.
+  Cold imports took 0.40–0.91 ms longer on Node, and a live weekly rule
+  retained 359–420 more bytes after its first query.
+  [Benchmark chart](benchmarks/results/pr169-2026-12-06/runtime-performance.png) ·
+  [Timings](benchmarks/results/pr169-2026-12-06/runtime-performance.csv) ·
+  [Startup and memory](benchmarks/results/pr169-2026-12-06/runtime-startup-heap.csv)
+
 ## 2.3.1 (2026-12-04)
 
 - Reduced the time and memory needed to query rules with large `BYHOUR`,
