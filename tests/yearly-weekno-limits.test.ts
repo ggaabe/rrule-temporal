@@ -190,12 +190,118 @@ describe('YEARLY rules with BYWEEKNO that take their weekday from DTSTART', () =
   });
 });
 
-/**
- * Seeded comparison with a brute-force reading: the days of the numbered weeks of each
- * recurrence year, kept when they pass every BYxxx part present. A week belongs to the
- * year that numbers it, so week 1 can bring days of the December before. Plain integer
- * calendar arithmetic, no library code.
- */
+describe('YEARLY BYWEEKNO at calendar-year boundaries (#173)', () => {
+  test.each([
+    ['20270101', 'BYWEEKNO=-1;BYDAY=SA;COUNT=2', ['2027-01-02', '2028-01-01']],
+    ['20270101', 'BYWEEKNO=53;COUNT=1', ['2027-01-01']],
+    ['20280101', 'BYWEEKNO=52;BYDAY=SA;COUNT=2', ['2028-01-01', '2028-12-30']],
+    ['20240101', 'INTERVAL=2;BYWEEKNO=1;BYDAY=TU;COUNT=3', ['2024-01-02', '2024-12-31', '2028-01-04']],
+    ['20260101', 'INTERVAL=2;BYWEEKNO=-1;BYYEARDAY=1;COUNT=2', ['2028-01-01', '2034-01-01']],
+    ['20240102', 'BYWEEKNO=1;BYDAY=TU;BYSETPOS=-1;COUNT=2', ['2024-12-31', '2025-12-30']],
+    ['20270101', 'BYWEEKNO=53,-1;BYDAY=FR,SA;BYSETPOS=2;COUNT=1', ['2027-01-02']],
+    ['20270101', 'WKST=SU;BYWEEKNO=52;BYDAY=SA;COUNT=1', ['2027-01-02']],
+    ['20240101', 'BYWEEKNO=-52;BYMONTH=12;BYMONTHDAY=31;UNTIL=20241231T090000Z', ['2024-12-31']],
+    ['20250101', 'BYWEEKNO=-53;BYMONTH=12;BYMONTHDAY=31;UNTIL=20251231T090000Z', ['2025-12-31']],
+  ] as const)('starts at %s with %s', (start, parts, expected) => {
+    for (const prefix of ['', 'RSCALE=GREGORIAN;']) {
+      const rruleString = `DTSTART:${start}T090000Z\nRRULE:${prefix}FREQ=YEARLY;${parts}`;
+      const rule = new RRuleTemporal({rruleString, strict: true});
+      expect(
+        rule.all().map((d) => d.toPlainDate().toString()),
+        rruleString,
+      ).toEqual(expected);
+      expect(
+        rule.all(() => true).map((d) => d.toPlainDate().toString()),
+        rruleString,
+      ).toEqual(expected);
+    }
+  });
+
+  test.each([
+    ['20260101', 'BYWEEKNO=-1;BYDAY=SA', '2028-01-01'],
+    ['20260101', 'BYWEEKNO=53;BYDAY=FR', '2027-01-01'],
+    ['20260101', 'BYWEEKNO=-1;BYYEARDAY=1', '2028-01-01'],
+    ['20260103', 'BYWEEKNO=-1;BYDAY=SU', '2027-01-03'],
+    ['20260105', 'BYWEEKNO=-1;BYDAY=SA', '2028-01-01'],
+    ['20260101', 'BYWEEKNO=1,53;BYDAY=TH,FR;UNTIL=20270101T090000Z', '2027-01-01'],
+  ])('queries from %s with %s include %s', (start, parts, day) => {
+    const rule = new RRuleTemporal({rruleString: `DTSTART:${start}T090000Z\nRRULE:FREQ=YEARLY;${parts}`});
+    const midnight = Temporal.ZonedDateTime.from(`${day}T00:00[UTC]`);
+    const occurrence = midnight.add({hours: 9});
+    const at = occurrence.epochNanoseconds;
+    expect(rule.all((_, i) => i < 10).map((d) => d.epochNanoseconds)).toContain(at);
+    expect(rule.next(midnight.subtract({seconds: 1}), true)?.epochNanoseconds).toBe(at);
+    expect(rule.next(midnight, true)?.epochNanoseconds).toBe(at);
+    expect(rule.next(occurrence, true)?.epochNanoseconds).toBe(at);
+    expect(rule.previous(occurrence, true)?.epochNanoseconds).toBe(at);
+    expect(rule.between(midnight, occurrence, true).map((d) => d.epochNanoseconds)).toEqual([at]);
+    expect(rule.between(midnight, occurrence)).toEqual([]);
+    expect(rule.matches(occurrence)).toBe(true);
+    expect(rule.occursOn(occurrence.toPlainDate())).toBe(true);
+  });
+
+  test('distinguishes matching year layouts with different neighboring leap years', () => {
+    // 2022 and 2033 both start on Saturday. Only the latter follows a 53-week year.
+    expect(dates('DTSTART:20220101T090000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=53;BYDAY=SA;UNTIL=20330101T090000Z')).toEqual([
+      '2027-01-02',
+      '2033-01-01',
+    ]);
+    // 2019 and 2030 start on Tuesday. Week one of 2020 is -53, while that of 2031 is -52.
+    expect(
+      dates('DTSTART:20190101T090000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=-52;BYMONTHDAY=31;BYDAY=TU;UNTIL=20301231T090000Z'),
+    ).toEqual(['2024-12-31', '2030-12-31']);
+  });
+
+  test('stops when the interval never selects a year containing the requested weekday', () => {
+    // Week one's Monday is in December 2025, and December 2026 ends in week 53.
+    const rule = new RRuleTemporal({
+      rruleString: 'DTSTART:20260101T090000Z\nRRULE:FREQ=YEARLY;INTERVAL=400;BYWEEKNO=1;BYDAY=MO;COUNT=1',
+      maxIterations: 2,
+    });
+    expect(rule.all()).toEqual([]);
+    expect(rule.next(new Date('2026-01-01T00:00:00Z'))).toBeNull();
+  });
+
+  test.each([
+    ['HEBREW', '20260912'],
+    ['CHINESE', '20240210'],
+    ['INDIAN', '20250322'],
+  ])('includes the first Saturday of the %s year when it is in the previous last week', (calendar, start) => {
+    const rule = new RRuleTemporal({
+      rruleString: `DTSTART:${start}T090000Z\nRRULE:RSCALE=${calendar};FREQ=YEARLY;BYWEEKNO=-1;BYDAY=SA;COUNT=1`,
+    });
+    expect(rule.all().map((d) => d.epochNanoseconds)).toEqual([rule.options().dtstart.epochNanoseconds]);
+  });
+
+  test('a Hebrew DTSTART keeps possible year days and stops on impossible intersections', () => {
+    const dtstart = Temporal.ZonedDateTime.from('2026-09-12T09:00[UTC]').withCalendar('hebrew');
+    const rule = new RRuleTemporal({
+      freq: 'YEARLY',
+      dtstart,
+      byYearDay: [1],
+      byWeekNo: [-1],
+      count: 1,
+      maxIterations: 2,
+    });
+    expect(rule.all().map((d) => d.epochNanoseconds)).toEqual([dtstart.epochNanoseconds]);
+    expect(rule.with({byWeekNo: [20]}).all()).toEqual([]);
+  });
+
+  test('seeks distant local years without replaying earlier periods or changing the inherited weekday', () => {
+    const rule = new RRuleTemporal({
+      dtstart: Temporal.ZonedDateTime.from('2010-01-01T09:00[Pacific/Auckland]'),
+      freq: 'YEARLY',
+      byWeekNo: [53],
+      maxIterations: 2,
+    });
+    const at = Temporal.ZonedDateTime.from('2027-01-01T09:00[Pacific/Auckland]');
+    expect(rule.next(at, true)?.toString()).toBe(at.toString());
+    expect(rule.between(at, at, true).map((d) => d.toString())).toEqual([at.toString()]);
+  });
+});
+
+// Scan each calendar day independently. The fourth day of its week determines the
+// week number, while the date itself determines the interval and BYSETPOS group.
 const seed = Number(process.env.RRULE_WEEKNO_FUZZ_SEED ?? 0x161) >>> 0;
 const cases = Number(process.env.RRULE_WEEKNO_FUZZ_CASES ?? 200);
 const WD = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
@@ -207,6 +313,7 @@ const isLeap = (year: number) => (year % 4 === 0 && year % 100 !== 0) || year % 
 type Rule = {
   start: {year: number; month: number; day: number; hour: number};
   interval: number;
+  wkst: number;
   byWeekNo: number[];
   byMonth?: number[];
   byYearDay?: number[];
@@ -216,12 +323,6 @@ type Rule = {
   bySetPos?: number[];
   count?: number;
   untilMs: number;
-};
-
-/** The Monday that starts week 1 of a year: the one on or before 4 January. */
-const firstWeekStart = (year: number) => {
-  const jan4 = epochDay(year, 1, 4);
-  return jan4 - (isoDow(jan4) - 1);
 };
 
 function reference(rule: Rule): number[] {
@@ -234,25 +335,26 @@ function reference(rule: Rule): number[] {
       ? [1, 2, 3, 4, 5, 6, 7]
       : [isoDow(startDay)];
   const out: number[] = [];
-  for (let year = start.year; epochDay(year, 1, 1) * DAY_MS <= rule.untilMs + 7 * DAY_MS; year += rule.interval) {
-    const first = firstWeekStart(year);
-    const weeks = (firstWeekStart(year + 1) - first) / 7;
-    const numbers = new Set(rule.byWeekNo.map((n) => (n > 0 ? n : weeks + n + 1)).filter((n) => n >= 1 && n <= weeks));
+  for (let year = start.year; epochDay(year, 1, 1) * DAY_MS <= rule.untilMs; year += rule.interval) {
+    const jan1 = epochDay(year, 1, 1);
+    const yearLength = isLeap(year) ? 366 : 365;
     let set: number[] = [];
-    for (const number of [...numbers].sort((a, b) => a - b)) {
-      for (let offset = 0; offset < 7; offset++) {
-        const day = first + (number - 1) * 7 + offset;
-        const date = new Date(day * DAY_MS);
-        const [y, month, dom] = [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate()];
-        const monthLength = new Date(Date.UTC(y, month, 0)).getUTCDate();
-        const yearLength = isLeap(y) ? 366 : 365;
-        const dayOfYear = day - epochDay(y, 1, 1) + 1;
-        if (!weekdays.includes(isoDow(day))) continue;
-        if (rule.byMonth && !rule.byMonth.includes(month)) continue;
-        if (rule.byMonthDay && !rule.byMonthDay.some((n) => (n > 0 ? n : monthLength + n + 1) === dom)) continue;
-        if (rule.byYearDay && !rule.byYearDay.some((n) => (n > 0 ? n : yearLength + n + 1) === dayOfYear)) continue;
-        for (const hour of rule.byHour ?? [start.hour]) set.push(day * DAY_MS + hour * 3_600_000);
-      }
+    for (let day = jan1; day < jan1 + yearLength; day++) {
+      if (!weekdays.includes(isoDow(day))) continue;
+      const fourth = day + 3 - ((isoDow(day) - rule.wkst + 7) % 7);
+      const weekYear = fourth < jan1 ? year - 1 : fourth >= jan1 + yearLength ? year + 1 : year;
+      const week = 1 + Math.floor((fourth - epochDay(weekYear, 1, 1)) / 7);
+      const fromEnd = -1 - Math.floor((epochDay(weekYear, 12, 31) - fourth) / 7);
+      if (!rule.byWeekNo.includes(week) && !rule.byWeekNo.includes(fromEnd)) continue;
+      const date = new Date(day * DAY_MS);
+      const month = date.getUTCMonth() + 1;
+      const dom = date.getUTCDate();
+      const monthLength = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const dayOfYear = day - jan1 + 1;
+      if (rule.byMonth && !rule.byMonth.includes(month)) continue;
+      if (rule.byMonthDay && !rule.byMonthDay.some((n) => (n > 0 ? n : monthLength + n + 1) === dom)) continue;
+      if (rule.byYearDay && !rule.byYearDay.some((n) => (n > 0 ? n : yearLength + n + 1) === dayOfYear)) continue;
+      for (const hour of rule.byHour ?? [start.hour]) set.push(day * DAY_MS + hour * 3_600_000);
     }
     if (rule.bySetPos && set.length) {
       const all = set;
@@ -276,6 +378,7 @@ function randomRule(random: (n: number) => number): Rule {
   const rule: Rule = {
     start,
     interval: pick([1, 1, 1, 1, 2, 3, 5, 28]),
+    wkst: 1 + random(7),
     byWeekNo: some(() => pick([1, 1, 2, 9, 20, 26, 52, 53, 53, -1, -2, -52, -53]), 3),
     untilMs: epochDay(start.year + 20 + random(60), 1 + random(12), 1 + random(28)) * DAY_MS,
   };
@@ -287,11 +390,9 @@ function randomRule(random: (n: number) => number): Rule {
     rule.byYearDay = some(() => pick([1, 2, 3, 60, 135, 140, 362, 363, 364, 365, 366, -1, -2, -3, -366]), 4);
   }
   if (random(2)) rule.byDay = some(() => pick(WD), 3);
-  // BYMONTH only next to a limit: BYWEEKNO=20;BYMONTH=1 alone still runs into maxIterations without UNTIL
-  if (limits !== 3 && random(5) === 0) rule.byMonth = some(() => pick([1, 5, 12]), 2);
+  if (random(5) === 0) rule.byMonth = some(() => pick([1, 5, 12]), 2);
   if (random(5) === 0) rule.byHour = some(() => random(24), 2).sort((a, b) => a - b);
-  // A position past the days only next to a limit: BYWEEKNO=20;BYSETPOS=2 alone still runs into maxIterations
-  if (random(6) === 0) rule.bySetPos = [limits === 3 ? pick([1, -1]) : pick([1, -1, 2])];
+  if (random(6) === 0) rule.bySetPos = [pick([1, -1, 2, -2])];
   if (random(3) === 0) rule.count = 1 + random(8);
   return rule;
 }
@@ -303,6 +404,7 @@ function toRruleString(rule: Rule): string {
   const parts = [
     'FREQ=YEARLY',
     `INTERVAL=${rule.interval}`,
+    `WKST=${WD[rule.wkst - 1]}`,
     `BYWEEKNO=${rule.byWeekNo}`,
     rule.byMonth && `BYMONTH=${rule.byMonth}`,
     rule.byYearDay && `BYYEARDAY=${rule.byYearDay}`,
