@@ -107,7 +107,7 @@ below. These correspond to the recurrence rule parts defined in RFC&nbsp;5545:
 | `byMonth` | Months of the year (1&ndash;12). |
 | `byMonthDay` | Days of the month (1&ndash;31 or negative from end). |
 | `byYearDay` | Days of the year (1&ndash;366 or negative from end). |
-| `byWeekNo` | ISO week numbers (1&ndash;53 or negative from end). |
+| `byWeekNo` | Week numbers (1&ndash;53 or negative from the end). Weeks start on `wkst`. Week 1 contains the fourth day of the year. For `YEARLY`, `interval` and `bySetPos` use the date's calendar year even when its week belongs to another year. |
 | `bySetPos` | Select n-th occurrence(s) after other filters. |
 | `wkst` | Weekday on which the week starts (`"MO"`..`"SU"`). |
 | `rDate` | Additional dates to include. |
