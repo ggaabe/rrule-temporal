@@ -66,9 +66,9 @@ function getCachedStepDuration(deltaMs: number): Temporal.Duration {
   return duration;
 }
 
-/** Cached Gregorian day-offset pattern for a MONTHLY (28 states) or YEARLY (14 states) period. */
+/** Cached Gregorian day-offset pattern for a MONTHLY or YEARLY period. */
 interface GregorianPeriodPattern {
-  /** Ascending, distinct day offsets relative to period start (day 1 -> 0; BYWEEKNO may spill outside 0..365). */
+  /** Ascending, distinct day offsets relative to period start (day 1 -> 0). */
   readonly dayOffsets: readonly number[];
   /** Total candidates before BYSETPOS, including any unselected middle days omitted from storage. */
   readonly candidates: number;
@@ -326,6 +326,11 @@ function gregorianCivilOfEpochDay(epochDay: number): {
   const dayOfYear = cum[month - 1]! + day;
   const daysInMonth = month === 2 && isLeap ? 29 : GREGORIAN_MONTH_LENGTHS[month - 1]!;
   return {year, month, day, dayOfYear, daysInMonth, daysInYear: isLeap ? 366 : 365};
+}
+
+/** Week one contains day four. Its start may precede the beginning of the calendar year. */
+function firstWeekOffset(firstDow: number, wkst: number): number {
+  return 3 - ((firstDow + 3 - wkst + 7) % 7);
 }
 
 function isoWeekInfoOfEpochDay(epochDay: number): {week: number; lastWeek: number} {
@@ -2358,6 +2363,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!this.opts.byYearDay || !this.opts.byWeekNo) return true;
 
     if (this.originalDtstart.calendarId === 'iso8601' || this.originalDtstart.calendarId === 'gregory') {
+      // yearlyDaysNeverMatch already checks the selected Gregorian years using WKST.
+      if (this.opts.freq === 'YEARLY') return true;
       const byYearDay = this.opts.byYearDay;
       const byWeekNo = this.opts.byWeekNo;
       for (let year = 2000; year < 2400; year++) {
@@ -2373,6 +2380,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
             }
           }
         }
+      }
+      return false;
+    }
+
+    if (this.opts.freq === 'YEARLY') {
+      // Keep the existing search for impossible intersections in other calendars.
+      // Their years need not have 52 or 53 weeks, so use the same dates as expansion.
+      let first = this.originalDtstart.toPlainDate().with({month: 1, day: 1});
+      for (let offset = 0; offset < 400; offset++) {
+        if (this.yearlyWeekDates(first, true).some((date) => this.matchesByYearDay(date))) return true;
+        first = first.add({years: 1});
       }
       return false;
     }
@@ -2418,12 +2436,22 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (freq !== 'YEARLY') return false;
     if (!['iso8601', 'gregory'].includes(this.originalDtstart.calendarId)) return false;
     if (byWeekNo) {
-      // BYMONTHDAY and BYYEARDAY limit the days of the numbered weeks, which repeat on the same cycle
-      if (!byMonthDay && !byYearDay) return false;
+      // A boundary weekday can be absent from every year selected by INTERVAL,
+      // or occur twice in one year and change which BYSETPOS values are possible.
+      if (
+        !byMonthDay &&
+        !byYearDay &&
+        !byMonth &&
+        interval === 1 &&
+        (!bySetPos || bySetPos.includes(1) || bySetPos.includes(-1))
+      ) {
+        return false;
+      }
     } else if (!(byDay || byMonthDay) || (!byYearDay && !(this.hasOrdinalByDay && !byMonth))) {
       return false;
     }
     if (this.yearlyDaysNeverMatchCache === undefined) {
+      const cyclePeriods = 400 / gcd(interval, 400);
       // BYSETPOS picks from a year's days x times, so a year holding fewer of them than the
       // position nearest to either end has no occurrence either.
       const {byHour, byMinute, bySecond} = this.opts;
@@ -2439,7 +2467,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         this.timeSlots?.length
       ) {
         const startYear = this.originalDtstart.year;
-        for (let k = 0; never && k < 400; k++) {
+        for (let k = 0; never && k < cyclePeriods; k++) {
           const year = startYear + k * interval;
           if (!Number.isSafeInteger(year) || year <= -271_821 || year >= 275_760) {
             never = false;
@@ -2450,7 +2478,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       } else {
         try {
           const firstYear = this.originalDtstart.toPlainDate().with({month: 1, day: 1});
-          for (let k = 0; never && k < 400; k++) {
+          for (let k = 0; never && k < cyclePeriods; k++) {
             const days = this.generateYearlyDateCandidates(firstYear.add({years: k * interval})).length;
             never = days * timesPerDay < nearestPosition;
           }
@@ -4574,12 +4602,55 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return false;
   }
 
-  private buildGregorianYearlyDayOffsets(
-    isLeap: boolean,
-    jan1Dow: number,
-    prevYearIsLeap: boolean,
-    nextYearIsLeap: boolean,
+  /**
+   * INTERVAL and BYSETPOS operate on calendar years. A date's week number,
+   * including a negative number, belongs to the year containing the week's
+   * fourth day. Only the two partial weeks can reference another week-year.
+   */
+  private yearlyWeekOffsets(
+    firstDow: number,
+    daysInYear: number,
+    prevDays: number,
+    nextDays: number,
+    limitWeekDays: boolean,
   ): number[] {
+    const weeks = this.opts.byWeekNo!;
+    const wkst = weekdayToIsoDay[(this.opts.wkst || 'MO') as Weekday]!;
+    const first = firstWeekOffset(firstDow, wkst);
+    const nextDow = addIsoDays(firstDow, daysInYear);
+    const next = daysInYear + firstWeekOffset(nextDow, wkst);
+    const weekCount = (next - first) / 7;
+    const weekdays = this.opts.byDay?.length
+      ? (this.allByDayIsoDays ?? [])
+      : limitWeekDays
+        ? [1, 2, 3, 4, 5, 6, 7]
+        : [this.originalDtstart.dayOfWeek];
+    const deltas = weekdays.map((dow) => (dow - wkst + 7) % 7);
+    const offsets: number[] = [];
+    const addWeek = (start: number) => {
+      for (const delta of deltas) {
+        const offset = start + delta;
+        if (offset >= 0 && offset < daysInYear) offsets.push(offset);
+      }
+    };
+
+    if (first > 0) {
+      const prev = firstWeekOffset(addIsoDays(firstDow, -prevDays), wkst) - prevDays;
+      const prevWeeks = (first - prev) / 7;
+      if (matchesNumericList(prevWeeks, weeks, prevWeeks)) addWeek(first - 7);
+    }
+    for (const week of weeks) {
+      const index = week > 0 ? week - 1 : weekCount + week;
+      if (index >= 0 && index < weekCount) addWeek(first + index * 7);
+    }
+    if (next < daysInYear) {
+      const following = daysInYear + nextDays + firstWeekOffset(addIsoDays(nextDow, nextDays), wkst);
+      if (matchesNumericList(1, weeks, (following - next) / 7)) addWeek(next);
+    }
+    return offsets;
+  }
+
+  private buildGregorianYearlyDayOffsets(year: number, isLeap: boolean, jan1Dow: number): number[] {
     const daysInYear = isLeap ? 366 : 365;
     const cum = isLeap ? GREGORIAN_CUMULATIVE_DAYS_LEAP : GREGORIAN_CUMULATIVE_DAYS_COMMON;
     const {byDay, byMonth, byMonthDay, byYearDay, byWeekNo} = this.opts;
@@ -4587,7 +4658,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const limitYearDays = Boolean(byYearDay) && !byWeekNo;
     const limitWeekDays = Boolean(byWeekNo) && Boolean(byMonthDay || byYearDay);
 
-    const offsets: number[] = [];
+    let offsets: number[] = [];
 
     if (byDay && !this.hasOrdinalByDay && !byMonth && !byMonthDay && !byYearDay && !byWeekNo) {
       // Weekdays repeat across month boundaries. A yearly pattern needs no month tables for this rule.
@@ -4670,61 +4741,25 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     if (byWeekNo) {
-      const wkstToken = extractWeekdayToken(this.opts.wkst || 'MO') ?? 'MO';
-      const wkst = weekdayToIsoDay[wkstToken] ?? 1;
-      const jan4Dow = addIsoDays(jan1Dow, 3);
-      const firstWeekStartOffset = 3 - ((jan4Dow - wkst + 7) % 7);
-      const nextJan4Dow = addIsoDays(jan1Dow, daysInYear + 3);
-      const nextWeekStartOffset = daysInYear + 3 - ((nextJan4Dow - wkst + 7) % 7);
-      const lastWeek = (nextWeekStartOffset - firstWeekStartOffset) / 7;
-      const targetDows = byDay?.length
-        ? (this.allByDayIsoDays ?? [])
-        : limitWeekDays
-          ? [1, 2, 3, 4, 5, 6, 7]
-          : [this.originalDtstart.dayOfWeek];
-      const dayDeltas = targetDows.map((dow) => (dow - wkst + 7) % 7).sort((a, b) => a - b);
-      const prevDaysInYear = prevYearIsLeap ? 366 : 365;
-      const nextDaysInYear = nextYearIsLeap ? 366 : 365;
-
-      for (let wIdx = 0; wIdx < byWeekNo.length; wIdx++) {
-        const weekNo = byWeekNo[wIdx]!;
-        if ((weekNo > 0 && weekNo > lastWeek) || (weekNo < 0 && -weekNo > lastWeek)) continue;
-        const weekIndex = weekNo > 0 ? weekNo - 1 : lastWeek + weekNo;
-        const weekStartOffset = firstWeekStartOffset + weekIndex * 7;
-        for (let dIdx = 0; dIdx < dayDeltas.length; dIdx++) {
-          const offset = weekStartOffset + dayDeltas[dIdx]!;
-          let month: number;
-          let day: number;
-          let daysInMonth: number;
-          let dayOfYear: number;
-          let yearLen: number;
-          if (offset < 0) {
-            month = 12;
-            day = 32 + offset;
-            daysInMonth = 31;
-            dayOfYear = prevDaysInYear + offset + 1;
-            yearLen = prevDaysInYear;
-          } else if (offset >= daysInYear) {
-            month = 1;
-            day = offset - daysInYear + 1;
-            daysInMonth = 31;
-            dayOfYear = day;
-            yearLen = nextDaysInYear;
-          } else {
-            const md = gregorianMonthDayOfYearDay(isLeap, offset + 1);
-            month = md.month;
-            day = md.day;
-            daysInMonth = md.daysInMonth;
-            dayOfYear = offset + 1;
-            yearLen = daysInYear;
-          }
-          if (monthMaskVal !== 0 && (monthMaskVal & (1 << month)) === 0) continue;
-          if (limitWeekDays) {
+      offsets = this.yearlyWeekOffsets(
+        jan1Dow,
+        daysInYear,
+        this.isGregorianLeapYear(year - 1) ? 366 : 365,
+        this.isGregorianLeapYear(year + 1) ? 366 : 365,
+        limitWeekDays,
+      );
+      if (monthMaskVal || limitWeekDays) {
+        let write = 0;
+        for (const offset of offsets) {
+          if (byYearDay && !matchesNumericList(offset + 1, byYearDay, daysInYear)) continue;
+          if (monthMaskVal || byMonthDay) {
+            const {month, day, daysInMonth} = gregorianMonthDayOfYearDay(isLeap, offset + 1);
+            if (monthMaskVal && (monthMaskVal & (1 << month)) === 0) continue;
             if (byMonthDay && !matchesNumericList(day, byMonthDay, daysInMonth)) continue;
-            if (byYearDay && !matchesNumericList(dayOfYear, byYearDay, yearLen)) continue;
           }
-          offsets.push(offset);
+          offsets[write++] = offset;
         }
+        offsets.length = write;
       }
     }
 
@@ -4746,19 +4781,21 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   ): GregorianPeriodPattern {
     const isLeap = this.isGregorianLeapYear(year);
     const jan1Dow = this.gregorianIsoDayOfWeek(year, 1, 1);
-    // A week spilling into a neighboring year can depend on its length when BYYEARDAY also filters it.
-    const useNeighbors = Boolean(this.opts.byWeekNo && this.opts.byYearDay);
-    const patterns = fullDays || useNeighbors ? undefined : (scanPatterns ?? (this.gregorianPeriodPatterns ??= []));
-    const key = (isLeap ? 7 : 0) + jan1Dow - 1;
+    const patterns = fullDays ? undefined : (scanPatterns ?? (this.gregorianPeriodPatterns ??= []));
+    let key = (isLeap ? 7 : 0) + jan1Dow - 1;
+    if (this.opts.byWeekNo && !isLeap) {
+      // With Monday weeks, a Saturday Jan 1 can be in week 52 or 53, and a
+      // Tuesday Jan 1 can end its year in week -52 or -53. Only those two
+      // layouts need a second pattern when the neighboring year is a leap year.
+      const wkst = weekdayToIsoDay[(this.opts.wkst || 'MO') as Weekday]!;
+      const day = ((jan1Dow - wkst + 7) % 7) + 1;
+      if (day === 6 && this.isGregorianLeapYear(year - 1)) key = 14;
+      if (day === 2 && this.isGregorianLeapYear(year + 1)) key = 15;
+    }
     const cached = patterns?.[key];
     if (cached) return cached;
 
-    let days = this.buildGregorianYearlyDayOffsets(
-      isLeap,
-      jan1Dow,
-      useNeighbors && this.isGregorianLeapYear(year - 1),
-      useNeighbors && this.isGregorianLeapYear(year + 1),
-    );
+    let days = this.buildGregorianYearlyDayOffsets(year, isLeap, jan1Dow);
     const slots = this.timeSlots!.length;
     const candidates = days.length * slots;
     const positions = this.opts.bySetPos;
@@ -5355,10 +5392,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       // An uncached expansion can reuse ranked patterns within this walk, then release them with its result.
       const scanPatterns: Array<GregorianPeriodPattern | undefined> | undefined =
         this.opts.cache === false && positions?.length ? [] : undefined;
-      const lastYear =
-        lastEpochDay !== undefined
-          ? gregorianYearMonthOfEpochDay(lastEpochDay).year + (this.opts.byWeekNo ? 1 : 0)
-          : undefined;
+      const lastYear = lastEpochDay !== undefined ? gregorianYearMonthOfEpochDay(lastEpochDay).year : undefined;
       let year = this.originalDtstart.year;
       let iterationCount = 0;
       while (true) {
@@ -6457,7 +6491,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     let yearCursor = start.toPlainDate().with({month: 1, day: 1});
     const lastGenerationYear = this.opts.until
       ? this.opts.until.withTimeZone(start.timeZoneId).withCalendar(start.calendarId).year +
-        (this.opts.byWeekNo ? 1 : 0)
+        (this.opts.freq === 'WEEKLY' && this.opts.byWeekNo ? 1 : 0)
       : undefined;
 
     while (true) {
@@ -9310,20 +9344,20 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       }
     }
 
-    if (this.opts.byWeekNo) {
-      const {lastWeek, firstWeekStart, tokens} = this.isoWeekByDay(sample);
-      // Without BYDAY the weekday comes from DTSTART, unless BYMONTHDAY or BYYEARDAY name the day
-      const weekdays = limitWeekDays && !this.opts.byDay?.length ? Object.keys(weekdayToIsoDay) : tokens;
-      for (const weekNo of this.opts.byWeekNo) {
-        if ((weekNo > 0 && weekNo > lastWeek) || (weekNo < 0 && -weekNo > lastWeek)) {
-          continue;
-        }
-        const weekIndex = weekNo > 0 ? weekNo - 1 : lastWeek + weekNo;
-        const weekStart = firstWeekStart.add({weeks: weekIndex});
-        occs.push(...this.addByDayDates(weekdays, weekStart));
+    if (this.opts.byWeekNo && this.opts.freq === 'YEARLY') {
+      for (const date of this.yearlyWeekDates(sample, limitWeekDays)) {
+        if (!this.opts.byMonth || this.opts.byMonth.includes(date.month)) occs.push(date);
       }
       if (limitWeekDays) {
         occs = occs.filter((dt) => this.matchesByMonthDay(dt) && this.matchesByYearDay(dt));
+      }
+    } else if (this.opts.byWeekNo) {
+      // Preserve the non-standard WEEKLY expansion outside strict mode.
+      const {lastWeek, firstWeekStart, tokens} = this.isoWeekByDay(sample);
+      for (const weekNo of this.opts.byWeekNo) {
+        const weekIndex = weekNo > 0 ? weekNo - 1 : lastWeek + weekNo;
+        if (weekIndex < 0 || weekIndex >= lastWeek) continue;
+        occs.push(...this.addByDayDates(tokens, firstWeekStart.add({weeks: weekIndex})));
       }
     }
 
@@ -9546,6 +9580,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const sorted = [...list].sort((a, b) => Temporal.ZonedDateTime.compare(a, b));
     const out = this.applyBySetPosToSortedList(sorted);
     return out.sort((a, b) => Temporal.ZonedDateTime.compare(a, b));
+  }
+
+  private yearlyWeekDates(yearStart: Temporal.PlainDate, limitWeekDays: boolean): Temporal.PlainDate[] {
+    const offsets = this.yearlyWeekOffsets(
+      yearStart.dayOfWeek,
+      yearStart.daysInYear,
+      yearStart.subtract({years: 1}).daysInYear,
+      yearStart.add({years: 1}).daysInYear,
+      limitWeekDays,
+    );
+    return offsets.map((days) => yearStart.add({days}));
   }
 
   private isoWeekByDay(sample: Temporal.PlainDate) {
@@ -9875,36 +9920,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         const monthsTokens = this.opts.byMonth as Array<number | string> | undefined;
         const months = this.monthsOfYear(calId, tgtYear);
 
-        const dayMap = weekdayToIsoDay;
-        const wkst = dayMap[(this.opts.wkst || 'MO') as keyof typeof dayMap]!;
-
-        // BYWEEKNO handling
         if (this.opts.byWeekNo && this.opts.byWeekNo.length > 0) {
-          const firstStart = this.rscaleFirstWeekStart(calId, tgtYear, wkst);
-          const lastWeek = this.rscaleLastWeekCount(calId, tgtYear, wkst);
-          const tokens = this.opts.byDay?.length
-            ? this.opts.byDay.map((tok) => extractWeekdayToken(tok)).filter((day): day is Weekday => day !== null)
-            : [Object.entries(dayMap).find(([, d]) => d === this.originalDtstart.dayOfWeek)![0]];
-          for (const wn of this.opts.byWeekNo) {
-            let idx = wn > 0 ? wn - 1 : lastWeek + wn;
-            if (idx < 0 || idx >= lastWeek) continue;
-            const weekStart = firstStart.add({weeks: idx});
-            for (const tok of tokens) {
-              const targetDow = dayMap[tok as keyof typeof dayMap]!;
-              const pd = weekStart.add({days: (targetDow - wkst + 7) % 7});
-              // BYMONTH filter if present
-              if (monthsTokens && monthsTokens.length > 0) {
-                if (!monthsTokens.some((t) => this.monthMatchesToken(pd.monthCode, t))) continue;
-              }
-              // BYYEARDAY filter if present
-              if (this.opts.byYearDay && this.opts.byYearDay.length > 0) {
-                const lastDay = this.endOfYear(calId, tgtYear).dayOfYear;
-                const matches = this.opts.byYearDay.some((d) => {
-                  const target = d > 0 ? d : lastDay + d + 1;
-                  return pd.dayOfYear === target;
-                });
-                if (!matches) continue;
-              }
+          const yearStart = this.startOfYear(calId, tgtYear);
+          for (const pd of this.yearlyWeekDates(yearStart, false)) {
+            if (this.rscaleMatchesByMonth(calId, pd) && this.rscaleMatchesByYearDay(calId, pd)) {
               occs.push(this.rscaleDate(pd));
             }
           }
