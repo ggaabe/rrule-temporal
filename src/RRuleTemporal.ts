@@ -722,8 +722,15 @@ function parseIcsDatePropertyLine(
   line: string,
   propertyName: 'DTSTART' | 'EXDATE' | 'RDATE',
 ): {valueType?: string; tzid?: string; value: string} | null {
-  const colonIndex = line.indexOf(':');
-  if (colonIndex === -1) return null;
+  // A quoted TZID such as "+05:30" contains a colon before the value.
+  let colonIndex = 0;
+  let quoted = false;
+  for (; colonIndex < line.length; colonIndex++) {
+    const char = line[colonIndex];
+    if (char === '"') quoted = !quoted;
+    else if (char === ':' && !quoted) break;
+  }
+  if (colonIndex === line.length) return null;
 
   const head = line.slice(0, colonIndex);
   const value = line.slice(colonIndex + 1);
@@ -9120,9 +9127,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   toString(): string {
     const dateValues = this.hasDateValues();
     const iso = this.originalDtstart.toString({smallestUnit: 'second'}).replace(/[-:]/g, '');
-    const dtLine = dateValues
-      ? `DTSTART;VALUE=DATE:${iso.slice(0, 8)}`
-      : `DTSTART;TZID=${this.tzid}:${iso.slice(0, 15)}`;
+    const tzid = this.tzid.includes(':') ? `"${this.tzid}"` : this.tzid;
+    const dtLine = dateValues ? `DTSTART;VALUE=DATE:${iso.slice(0, 8)}` : `DTSTART;TZID=${tzid}:${iso.slice(0, 15)}`;
     const rule: string[] = [];
     const {
       freq,
