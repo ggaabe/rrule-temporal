@@ -18,24 +18,31 @@ export const weekdayToIsoDay: Record<Weekday, number> = {
   SU: 7,
 };
 
-/**
- * RSCALE values (CLDR calendar names) that the non-Gregorian engine generates, with the Temporal
- * calendar of each, its highest regular month number and the days of its longest month.
- */
-const rscaleCalendars: ReadonlyMap<string, {readonly id: string; readonly months: number; readonly monthDays: number}> =
-  new Map([
-    // The calendar library gives one month of the Chinese year 4743 60 days.
-    ['CHINESE', {id: 'chinese', months: 12, monthDays: 60}],
-    ['HEBREW', {id: 'hebrew', months: 12, monthDays: 30}],
-    ['INDIAN', {id: 'indian', months: 12, monthDays: 31}],
-    // Temporal has no calendar for CLDR's unqualified "islamic", which leaves the variant open.
-    // Umm al-Qura is the one java.time resolves the same name to.
-    ['ISLAMIC', {id: 'islamic-umalqura', months: 12, monthDays: 30}],
-    ['ISLAMIC-UMALQURA', {id: 'islamic-umalqura', months: 12, monthDays: 30}],
-    ['ISLAMIC-CIVIL', {id: 'islamic-civil', months: 12, monthDays: 30}],
-    ['ISLAMIC-TBLA', {id: 'islamic-tbla', months: 12, monthDays: 30}],
-    ['COPTIC', {id: 'coptic', months: 13, monthDays: 30}],
-  ]);
+interface RscaleCalendar {
+  /** The Temporal calendar */
+  readonly id: string;
+  /** The highest regular month number */
+  readonly months: number;
+  /** The days of the longest month */
+  readonly monthDays: number;
+  /** Whether SKIP moves a BYYEARDAY that the year does not have */
+  readonly skipYearDay?: boolean;
+}
+
+/** RSCALE values (CLDR calendar names) that the non-Gregorian engine generates. */
+const rscaleCalendars: ReadonlyMap<string, RscaleCalendar> = new Map<string, RscaleCalendar>([
+  // The calendar library gives one month of the Chinese year 4743 60 days.
+  ['CHINESE', {id: 'chinese', months: 12, monthDays: 60}],
+  ['HEBREW', {id: 'hebrew', months: 12, monthDays: 30}],
+  ['INDIAN', {id: 'indian', months: 12, monthDays: 31}],
+  // Temporal has no calendar for CLDR's unqualified "islamic", which leaves the variant open.
+  // Umm al-Qura is the one java.time resolves the same name to.
+  ['ISLAMIC', {id: 'islamic-umalqura', months: 12, monthDays: 30, skipYearDay: true}],
+  ['ISLAMIC-UMALQURA', {id: 'islamic-umalqura', months: 12, monthDays: 30, skipYearDay: true}],
+  ['ISLAMIC-CIVIL', {id: 'islamic-civil', months: 12, monthDays: 30, skipYearDay: true}],
+  ['ISLAMIC-TBLA', {id: 'islamic-tbla', months: 12, monthDays: 30, skipYearDay: true}],
+  ['COPTIC', {id: 'coptic', months: 13, monthDays: 30, skipYearDay: true}],
+]);
 /** The most days a year has in any of these calendars: a Hebrew or Chinese year with a leap month. */
 const RSCALE_MAX_YEAR_DAYS = 385;
 const RSCALE_YEAR_CACHE_SIZE = 1000;
@@ -10041,6 +10048,17 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return null; // OMIT
   }
 
+  /** rscaleMonthDay() for a day of the year. BYMONTH and BYMONTHDAY match no day that the year does not have. */
+  private rscaleYearDay(year: RscaleYear, day: number): number | null {
+    const {byMonth, byMonthDay, rscale, skip} = this.opts;
+    const target = day > 0 ? day : year.days + day + 1;
+    if (target >= 1 && target <= year.days) return year.start + target - 1;
+    if (byMonth || byMonthDay || !rscaleCalendars.get(rscale!)!.skipYearDay) return null;
+    if (skip === 'BACKWARD') return target < 1 ? year.start - 1 : year.start + year.days - 1;
+    if (skip === 'FORWARD') return target < 1 ? year.start : year.start + year.days;
+    return null; // OMIT
+  }
+
   /** BYDAY as an expansion of a month or year, with ordinals counted within it. */
   private rscaleWeekdaysOf(span: RscaleSpan): number[] {
     const out: number[] = [];
@@ -10087,11 +10105,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
     if (byYearDay) {
       return byYearDay
-        .map((day) => (day > 0 ? day : year.days + day + 1))
-        .filter((day) => day >= 1 && day <= year.days)
-        .map((day) => year.start + day - 1)
+        .map((day) => this.rscaleYearDay(year, day))
         .filter(
-          (day) => this.rscaleMatchesMonthParts(calId, year, day) && this.rscaleMatchesPeriodByDay(calId, year, day),
+          (day): day is number =>
+            day !== null &&
+            this.rscaleMatchesMonthParts(calId, year, day) &&
+            this.rscaleMatchesPeriodByDay(calId, year, day),
         );
     }
     if (!byMonth && byDay && !byMonthDay) return this.rscaleWeekdaysOf(year);

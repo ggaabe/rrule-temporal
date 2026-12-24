@@ -260,6 +260,11 @@ What SKIP does:
   - `BACKWARD`: move to the previous valid day/month (e.g., Feb 28).
   - `FORWARD`: move to the next valid day/month (e.g., Mar 1).
 - RFC 7529 defines the evaluation order; notably, SKIP may apply after `BYMONTH` (invalid month) and after `BYMONTHDAY` (invalid day). If SKIP changes the month and that leads to an invalid day‑of‑month, SKIP is re‑applied for the day step.
+- With `FREQ=YEARLY` in the Hijri and Coptic calendars, `SKIP` also moves a `BYYEARDAY` that the year does not have, before `BYDAY` limits it:
+  - A day after the end of the year (e.g., `355` in a 354‑day year) becomes the last day of the year with `BACKWARD`, and the first day of the next year with `FORWARD`.
+  - A day before the start of the year (e.g., `-355`) becomes the last day of the previous year with `BACKWARD`, and the first day of the year with `FORWARD`.
+  - The day is omitted when the rule also has `BYMONTH`, `BYMONTHDAY` or `BYWEEKNO`. The other calendars always omit it.
+- A `BYWEEKNO` week that the year does not have is always omitted.
 
 Leap months and BYMONTH:
 - `BYMONTH` accepts the calendar’s own month numbers: 1 to 12, and 13 with `RSCALE=COPTIC`.

@@ -235,6 +235,66 @@ describe('RSCALE time zone', () => {
   });
 });
 
+describe('SKIP and a BYYEARDAY that the year does not have (RFC 7529 section 4.1)', () => {
+  // The civil Hijri years 1445 and 1447 have 355 days, 1446, 1448 and 1449 have 354.
+  // 1446 begins on 2024-07-08, 1447 on 2025-06-27, 1448 on 2026-06-17 and 1449 on 2027-06-06.
+  const dates = (rrule: string, count = 4, scale = 'ISLAMIC-CIVIL') =>
+    first(parse(`RSCALE=${scale};FREQ=YEARLY;${rrule}`, '20240707T090000'), count).map(day);
+
+  test.each([
+    ['BACKWARD', 355, ['2024-07-07', '2025-06-26', '2026-06-16', '2027-06-05']],
+    ['FORWARD', 355, ['2024-07-07', '2025-06-27', '2026-06-16', '2027-06-06']],
+    ['BACKWARD', -355, ['2024-07-07', '2025-06-27', '2026-06-16', '2027-06-05']],
+    ['FORWARD', -355, ['2024-07-08', '2025-06-27', '2026-06-17', '2027-06-06']],
+    ['OMIT', 355, ['2024-07-07', '2026-06-16', '2029-05-14', '2032-04-11']],
+  ])('SKIP=%s;BYYEARDAY=%i', (skip, yearDay, expected) => {
+    expect(dates(`SKIP=${skip};BYYEARDAY=${yearDay}`)).toEqual(expected);
+  });
+
+  test('BYDAY limits the moved date', () => {
+    const moved = dates('SKIP=BACKWARD;BYYEARDAY=355', 60);
+    const limited = dates('SKIP=BACKWARD;BYYEARDAY=355;BYDAY=TH', 5);
+    const thursdays = moved.filter((date) => Temporal.PlainDate.from(date!).dayOfWeek === 4);
+    expect(limited).toEqual(thursdays.slice(0, 5));
+    expect(limited[0]).toBe('2025-06-26');
+  });
+
+  test('a date that two years produce counts once', () => {
+    const expected = ['2024-07-07', '2024-07-08', '2025-06-27', '2026-06-16', '2026-06-17', '2027-06-06'];
+    const rrule = 'RSCALE=ISLAMIC-CIVIL;FREQ=YEARLY;SKIP=FORWARD;BYYEARDAY=1,355;COUNT=6';
+    expect(parse(rrule, '20240707T090000').all().map(day)).toEqual(expected);
+  });
+
+  test('a date that one year produces twice has one BYSETPOS position', () => {
+    expect(dates('SKIP=BACKWARD;BYYEARDAY=354,355;BYSETPOS=2', 3)).toEqual(['2024-07-07', '2026-06-16', '2029-05-14']);
+  });
+
+  test.each([
+    'BYMONTH=12;BYYEARDAY=355',
+    'BYMONTHDAY=29,30;BYYEARDAY=355',
+    'BYWEEKNO=50,51,52,53;BYYEARDAY=355',
+    'BYWEEKNO=51',
+  ])('%s omits what the year does not have', (parts) => {
+    const omitted = dates(`SKIP=OMIT;${parts}`, 3);
+    expect(dates(`SKIP=BACKWARD;${parts}`, 3)).toEqual(omitted);
+    expect(dates(`SKIP=FORWARD;${parts}`, 3)).toEqual(omitted);
+  });
+
+  test.each(['DAILY', 'HOURLY'])('%s: BYYEARDAY only limits', (freq) => {
+    const limited = (skip: string) =>
+      first(parse(`RSCALE=ISLAMIC-CIVIL;FREQ=${freq};SKIP=${skip};BYYEARDAY=355`, '20240801T090000'), 3).map(minute);
+    expect(limited('OMIT')[0]).toContain('2026-06-16');
+    expect(limited('BACKWARD')).toEqual(limited('OMIT'));
+    expect(limited('FORWARD')).toEqual(limited('OMIT'));
+  });
+
+  test.each(['GREGORIAN', 'HEBREW', 'INDIAN', 'CHINESE'])('%s still omits the day', (scale) => {
+    const omitted = dates('SKIP=OMIT;BYYEARDAY=1,366', 6, scale);
+    expect(dates('SKIP=BACKWARD;BYYEARDAY=1,366', 6, scale)).toEqual(omitted);
+    expect(dates('SKIP=FORWARD;BYYEARDAY=1,366', 6, scale)).toEqual(omitted);
+  });
+});
+
 describe('RSCALE UNTIL', () => {
   test('includes a date that SKIP=BACKWARD moves to the day before its month', () => {
     const rule = parse(
