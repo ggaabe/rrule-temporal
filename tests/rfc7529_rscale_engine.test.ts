@@ -304,6 +304,21 @@ describe('SKIP and a BYYEARDAY that the year does not have (RFC 7529 section 4.1
   });
 });
 
+describe('RSCALE clock changes', () => {
+  // Apia had no 30 December 2011, a Friday. Lord Howe's clocks go back by 30 minutes on 7 April 2024.
+  test.each([
+    ['FREQ=DAILY;COUNT=5', '20111228T090000', 'Pacific/Apia', '2012-01-02T09:00'],
+    ['FREQ=WEEKLY;BYDAY=FR;COUNT=4', '20111216T090000', 'Pacific/Apia', '2012-01-13T09:00'],
+    ['FREQ=HOURLY;BYMINUTE=0,30;COUNT=8', '20240407T001500', 'Australia/Lord_Howe', '2024-04-07T04:00'],
+  ])('%s from %s %s', (rrule, dtstart, tz, last) => {
+    const gregorian = parse(rrule, dtstart, tz).all();
+    expect(minute(gregorian[gregorian.length - 1]!)).toBe(last);
+    for (const scale of ['ISLAMIC', 'COPTIC']) {
+      expect(parse(`RSCALE=${scale};${rrule}`, dtstart, tz).all().map(String)).toEqual(gregorian.map(String));
+    }
+  });
+});
+
 describe('RSCALE UNTIL', () => {
   test('includes a date that SKIP=BACKWARD moves to the day before its month', () => {
     const rule = parse(
