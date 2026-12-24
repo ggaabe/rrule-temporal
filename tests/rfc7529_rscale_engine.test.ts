@@ -18,6 +18,8 @@ describe('RSCALE calendars', () => {
     const dates = (scale: string) => first(parse(`RSCALE=${scale};FREQ=MONTHLY;BYMONTHDAY=1`), 40).map(day);
     expect(dates('ISLAMIC')).toEqual(dates('ISLAMIC-UMALQURA'));
     expect(dates('islamic')).toEqual(dates('ISLAMIC'));
+    const options = {freq: 'MONTHLY', byMonthDay: [1], dtstart: at('2025-01-01T09:00')} as const;
+    expect(first(new RRuleTemporal({...options, rscale: 'islamic'}), 40).map(day)).toEqual(dates('ISLAMIC'));
     expect(dates('ISLAMIC')).not.toEqual(dates('ISLAMIC-CIVIL'));
     expect(dates('ISLAMIC-TBLA')).not.toEqual(dates('ISLAMIC-CIVIL'));
   });
@@ -157,15 +159,160 @@ describe('RSCALE YEARLY expansion and limits (RFC 5545 section 3.3.10)', () => {
 
   test('SKIP and BYSETPOS keep adjacent months in chronological order', () => {
     // Safar has 29 days, so its day 30 is 1 Rabi al-Awwal, which the next month selects at another time.
+    const rrule = 'RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;SKIP=FORWARD;BYMONTHDAY=1,30;BYHOUR=9,17;BYSETPOS=1,-1';
+    // Without COUNT, the callback sees each date as the engine finds it, and all() does not sort them.
+    const seen: Temporal.ZonedDateTime[] = [];
+    parse(rrule, '20250727T000000').all((date) => seen.push(date) < 8);
+    const expected = [
+      '2025-07-27T09:00',
+      '2025-08-25T09:00',
+      '2025-08-25T17:00',
+      '2025-09-23T17:00',
+      '2025-09-24T09:00',
+      '2025-10-23T09:00',
+      '2025-10-23T17:00',
+      '2025-11-21T17:00',
+    ];
+    expect(seen.map(minute)).toEqual(expected);
+    expect(parse(`${rrule};COUNT=8`, '20250727T000000').all().map(minute)).toEqual(expected);
+  });
+
+  test('BYYEARDAY chooses the days of a BYWEEKNO week, so the weekday of DTSTART does not', () => {
+    const rule = parse('RSCALE=ISLAMIC-CIVIL;FREQ=YEARLY;BYWEEKNO=1,2;BYYEARDAY=4,5,6');
+    const expected = ['2025-06-30', '2025-07-01', '2025-07-02', '2026-06-20', '2026-06-21', '2026-06-22'];
+    expect(first(rule, 6).map(day)).toEqual(expected);
+  });
+
+  test('SKIP and BYSETPOS keep adjacent years in chronological order', () => {
+    // Dhu al-Hijja 1447 has 29 days, so its day 30 is 1 Muharram 1448.
+    const rrule =
+      'RSCALE=ISLAMIC-CIVIL;FREQ=YEARLY;SKIP=FORWARD;BYMONTH=1,12;BYMONTHDAY=1,30;BYHOUR=9,17;BYSETPOS=1,-1';
+    const seen = first(parse(rrule, '20250601T000000'), 8);
+    expect(seen).toHaveLength(8);
+    expect(seen.map(minute)).toEqual([...seen].sort(Temporal.ZonedDateTime.compare).map(minute));
+    expect(seen.map(minute).slice(0, 2)).toEqual(['2025-06-27T09:00', '2025-06-27T17:00']);
+  });
+
+  test('SKIP=FORWARD moves day 31 and day -30 to the first of a month', () => {
+    const dates = (day: number) => first(parse(`RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;SKIP=FORWARD;BYMONTHDAY=${day}`), 12);
+    expect(dates(31).map(day)).toEqual(dates(1).map(day));
+    expect(dates(-30).map(day)).toEqual(dates(1).map(day));
+  });
+
+  test('BYDAY ordinals of a date that SKIP moves out of the year count in the year it moves to', () => {
+    const week = (ord: number) => ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].map((token) => ord + token).join(',');
+    const dates = (skip: string, monthDay: number, ord: number) =>
+      first(parse(`RSCALE=ISLAMIC;FREQ=YEARLY;SKIP=${skip};BYMONTHDAY=${monthDay};BYDAY=${week(ord)}`), 4).map(day);
+    // 1 Muharram after a 29-day Dhu al-Hijja, and the last of Dhu al-Hijja before a 29-day Muharram.
+    expect(dates('FORWARD', 30, 1)).toEqual(['2025-06-26', '2026-06-16', '2028-05-25', '2029-05-14']);
+    expect(dates('BACKWARD', -30, -1)).toEqual(['2026-06-15', '2027-06-05', '2033-03-31', '2034-03-21']);
+  });
+
+  test('BYSETPOS counts the times of a date', () => {
+    const rule = parse('RSCALE=ISLAMIC;FREQ=YEARLY;BYHOUR=1,23;BYSETPOS=2');
+    expect(first(rule, 3).map(minute)).toEqual(['2025-01-01T23:00', '2025-12-21T23:00', '2026-12-10T23:00']);
+  });
+
+  test('BYMONTHDAY does not apply to WEEKLY', () => {
+    const got = first(parse('RSCALE=ISLAMIC;FREQ=WEEKLY;BYMONTHDAY=31'), 3);
+    expect(got.map(day)).toEqual(['2025-01-01', '2025-01-08', '2025-01-15']);
+  });
+});
+
+describe('RSCALE time zone', () => {
+  test('is the tzid option when DTSTART is in another zone', () => {
+    const rule = new RRuleTemporal({
+      freq: 'MONTHLY',
+      rscale: 'ISLAMIC',
+      byMonthDay: [1],
+      tzid: 'Pacific/Auckland',
+      dtstart: at('2025-01-01T02:00', 'UTC'),
+    });
+    expect(first(rule, 2).map(String)).toEqual([
+      '2025-01-31T02:00:00+13:00[Pacific/Auckland]',
+      '2025-03-01T02:00:00+13:00[Pacific/Auckland]',
+    ]);
+  });
+});
+
+describe('RSCALE UNTIL', () => {
+  test('includes a date that SKIP=BACKWARD moves to the day before its month', () => {
     const rule = parse(
-      'RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;SKIP=FORWARD;BYMONTHDAY=1,30;BYHOUR=9,17;BYSETPOS=1,-1;COUNT=8',
-      '20250727T000000',
+      'RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;SKIP=BACKWARD;BYMONTHDAY=-30;UNTIL=20250330T090000Z',
+      '20250101T090000',
+      'UTC',
     );
-    const got = rule.all();
-    expect(got).toHaveLength(8);
-    const sorted = [...got].sort(Temporal.ZonedDateTime.compare);
-    expect(got.map(minute)).toEqual(sorted.map(minute));
-    expect(new Set(got.map(minute)).size).toBe(8);
+    expect(rule.all().map(day)).toEqual(['2025-01-01', '2025-01-30', '2025-03-01', '2025-03-30']);
+  });
+
+  test('is read in the time zone of DTSTART', () => {
+    // 17:00Z on 2 March is 06:00 on 3 March in Auckland.
+    const rule = parse('RSCALE=ISLAMIC;FREQ=DAILY;UNTIL=20250302T170000Z', '20250301T060000', 'Pacific/Auckland');
+    expect(rule.all().map(day)).toEqual(['2025-03-01', '2025-03-02', '2025-03-03']);
+  });
+});
+
+describe('RSCALE rules that never match', () => {
+  const never = [
+    'RSCALE=ISLAMIC;FREQ=YEARLY;BYDAY=MO;BYSETPOS=60',
+    'RSCALE=HEBREW;FREQ=YEARLY;SKIP=FORWARD;BYDAY=MO;BYSETPOS=-90',
+    'RSCALE=COPTIC;FREQ=YEARLY;BYMONTHDAY=31',
+    'RSCALE=INDIAN;FREQ=MONTHLY;BYDAY=MO;BYSETPOS=6',
+    'RSCALE=ISLAMIC;FREQ=WEEKLY;BYDAY=MO;BYSETPOS=3',
+    'RSCALE=ISLAMIC;FREQ=YEARLY;BYYEARDAY=1,2,3;BYMONTHDAY=9',
+  ];
+
+  test.each(never)('%s ends at maxIterations or at UNTIL', (rrule) => {
+    const error = 'Maximum iterations (10000) exceeded in all()';
+    expect(() => parse(rrule).next(at('2026-01-01T00:00'))).toThrow(error);
+    expect(() => parse(rrule).all(() => true)).toThrow(error);
+    expect(parse(`${rrule};UNTIL=20400101T000000Z`).all()).toEqual([]);
+    expect(parse(`${rrule};UNTIL=20400101T000000Z`).next(at('2026-01-01T00:00'))).toBeNull();
+  });
+
+  test('maxIterations allows as many periods as it says', () => {
+    // 1 Muharram 1449, the start of the fourth year, is 2027-06-06. SKIP=BACKWARD could reach the day before it.
+    const rule = (until: string) =>
+      new RRuleTemporal({
+        rruleString: `DTSTART:20250101T090000Z\nRRULE:RSCALE=ISLAMIC;FREQ=YEARLY;BYDAY=MO;BYSETPOS=60;UNTIL=${until}T120000Z`,
+        maxIterations: 3,
+      });
+    expect(rule('20270604').all()).toEqual([]);
+    expect(() => rule('20270605').all()).toThrow('Maximum iterations (3) exceeded in all()');
+  });
+
+  test('DAILY counts only the dates it stops at', () => {
+    expect(parse('RSCALE=ISLAMIC;FREQ=DAILY;BYMONTHDAY=31;UNTIL=20600101T000000Z').all()).toEqual([]);
+    expect(first(parse('RSCALE=ISLAMIC;FREQ=DAILY;INTERVAL=7;BYDAY=TU'), 1)).toEqual([]);
+    // The next leap month 1 is in 2262, further than 30 years of the search.
+    const rule = new RRuleTemporal({
+      rruleString: 'DTSTART:20250101T090000Z\nRRULE:RSCALE=CHINESE;FREQ=DAILY;BYMONTH=1L',
+      maxIterations: 30,
+    });
+    expect(() => rule.next(at('2026-01-01T00:00'))).toThrow('Maximum iterations (30) exceeded in all()');
+  });
+
+  test('a rule whose search leaves the range of Temporal ends without an error', () => {
+    expect(first(parse('RSCALE=ISLAMIC;FREQ=YEARLY;INTERVAL=1000;BYDAY=MO;BYSETPOS=60'), 1)).toEqual([]);
+  });
+
+  test.each([1, -1])('maxCandidateEvaluations counts the candidates that BYSETPOS=%i00 misses', (sign) => {
+    // Each year has 50 or 51 Mondays, so the limit is passed in the second year.
+    const rule = new RRuleTemporal({
+      rruleString: `DTSTART:20250101T090000Z\nRRULE:RSCALE=ISLAMIC;FREQ=YEARLY;BYDAY=MO;BYSETPOS=${sign * 100}`,
+      maxCandidateEvaluations: 60,
+    });
+    expect(() => rule.next(at('2026-01-01T00:00'))).toThrow('Maximum candidate evaluations (60) exceeded');
+  });
+
+  test('BYSETPOS can reach the weeks of a month that SKIP brings in from the next year', () => {
+    // A leap month 12 that the year does not have is month 1 of the next year with SKIP=FORWARD.
+    const months = Array.from({length: 12}, (_, index) => `${index + 1},${index + 1}L`).join(',');
+    const rule = parse(
+      `RSCALE=CHINESE;FREQ=YEARLY;SKIP=FORWARD;BYMONTH=${months};BYDAY=MO;BYSETPOS=59`,
+      '20200101T090000',
+    );
+    expect(first(rule, 3).map(day)).toEqual(['2021-03-08', '2024-03-04', '2026-03-16']);
   });
 });
 
@@ -291,6 +438,27 @@ describe('RSCALE queries far from DTSTART', () => {
     expect(day(rule.next(at('2030-03-01T00:00')))).toBe('2030-12-26');
     const last = rule.previous(at('2025-12-01T00:00'));
     expect(minute(last)).toBe('2025-03-29T23:59');
+  });
+
+  test('previous() after the end of the rule', () => {
+    const rrule = 'RSCALE=ISLAMIC;FREQ=MONTHLY;BYMONTHDAY=1';
+    expect(day(parse(`${rrule};UNTIL=20250601T000000Z`).previous(at('2026-01-01T00:00')))).toBe('2025-05-28');
+    const counted = new RRuleTemporal({
+      rruleString: `DTSTART;TZID=Africa/Cairo:20250101T090000\nRRULE:${rrule};COUNT=5`,
+      strict: true,
+    });
+    expect(day(counted.previous(at('2026-01-01T00:00')))).toBe(day(counted.all()[4]!));
+  });
+
+  test('dense sub-daily rules with an EXDATE start at the query too', () => {
+    const rule = new RRuleTemporal({
+      rruleString: [
+        'DTSTART;TZID=UTC:20000101T000000',
+        'RRULE:RSCALE=ISLAMIC;FREQ=MINUTELY;BYMONTH=9',
+        'EXDATE;TZID=UTC:20000102T000000',
+      ].join('\n'),
+    });
+    expect(minute(rule.next(at('2025-02-01T00:00', 'UTC')))).toBe('2025-03-01T00:00');
   });
 
   test('sparse BYMONTH with COUNT skips the months between', () => {
