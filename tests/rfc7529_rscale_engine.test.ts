@@ -473,6 +473,26 @@ describe('RSCALE rules that never match', () => {
     expect(yearly[yearly.length - 1]!.month).toBeGreaterThan(7);
   });
 
+  test('SKIP=BACKWARD does not move a month that is past the range of Temporal', () => {
+    const dtstart = Temporal.ZonedDateTime.from('+275757-01-01T09:00[UTC]');
+    const dates = (byMonth: number | string) =>
+      new RRuleTemporal({
+        freq: 'YEARLY',
+        rscale: 'ISLAMIC-CIVIL',
+        skip: 'BACKWARD',
+        byMonth: [byMonth],
+        byMonthDay: [1],
+        dtstart,
+      })
+        .all(() => true)
+        .map(day);
+    expect(dates(12)).toEqual(['+275757-04-30', '+275758-04-19', '+275759-04-08', '+275760-03-28']);
+    expect(dates('12L')).toEqual(dates(12));
+    // Month 3 of the last year is there, so a leap month 3 still moves to it.
+    expect(dates('3L')).toEqual(dates(3));
+    expect(dates(3)).toHaveLength(4);
+  });
+
   test('a rule whose search leaves the range of Temporal ends without an error', () => {
     expect(first(parse('RSCALE=ISLAMIC;FREQ=YEARLY;INTERVAL=1000;BYDAY=MO;BYSETPOS=60'), 1)).toEqual([]);
   });
