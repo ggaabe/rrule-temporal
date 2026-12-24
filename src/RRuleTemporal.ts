@@ -9889,7 +9889,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (this.opts.skip === 'BACKWARD') {
       // Only a leap month can be missing, and it follows a month of its year. But the last year ends
       // early, outside the range of Temporal, and its later months are not there to be moved.
-      const earlier = months.filter((month) => month.code < monthCode).slice(-1)[0]!;
+      const earlier: RscaleMonth | undefined = months.filter((month) => month.code < monthCode).slice(-1)[0];
+      if (!earlier) return null; // An invalid token, such as 0L
       const end = earlier.start + earlier.days;
       return earlier === months[months.length - 1] && end < year.start + year.days ? null : earlier;
     }

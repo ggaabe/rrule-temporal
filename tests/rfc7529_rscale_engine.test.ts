@@ -39,6 +39,15 @@ describe('RSCALE calendars', () => {
     expect(parse('FREQ=YEARLY;BYMONTH=9,13').options().byMonth).toEqual([9]);
   });
 
+  test('SKIP=BACKWARD ignores a BYMONTH token that no month comes before', () => {
+    const rule = parse(
+      'RSCALE=ISLAMIC;FREQ=YEARLY;SKIP=BACKWARD;BYMONTH=0L,9;BYMONTHDAY=1;COUNT=2',
+      '20250101T090000',
+      'UTC',
+    );
+    expect(rule.all().map(day)).toEqual(['2025-03-01', '2026-02-18']);
+  });
+
   test.each([
     'RSCALE=ISLAMIC;SKIP=OMIT;FREQ=DAILY;BYMONTH=9',
     'RSCALE=ISLAMIC-UMALQURA;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30',
