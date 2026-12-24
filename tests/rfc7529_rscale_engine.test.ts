@@ -169,6 +169,55 @@ describe('RSCALE YEARLY expansion and limits (RFC 5545 section 3.3.10)', () => {
   });
 });
 
+describe('RSCALE dates that SKIP=FORWARD moves out of the period before DTSTART', () => {
+  test('COUNT includes a DTSTART that was moved to its date', () => {
+    // Sha'ban 1446 has 29 days, so its day 30 is 1 Ramadan, 2025-03-01.
+    const rrule = 'RSCALE=ISLAMIC;FREQ=MONTHLY;SKIP=FORWARD;BYMONTHDAY=30;COUNT=3';
+    const expected = ['2025-03-01', '2025-03-30', '2025-04-28'];
+    for (const includeDtstart of [false, true]) {
+      const rule = new RRuleTemporal({
+        rruleString: `DTSTART;TZID=Africa/Cairo:20250301T090000\nRRULE:${rrule}`,
+        includeDtstart,
+      });
+      expect(rule.all().map(day)).toEqual(expected);
+      expect(rule.between(at('2025-03-01T00:00'), at('2026-01-01T00:00')).map(day)).toEqual(expected);
+      expect(day(rule.next(at('2025-01-01T00:00')))).toBe('2025-03-01');
+      expect(day(rule.previous(at('2025-03-02T00:00')))).toBe('2025-03-01');
+      expect(day(rule.previous(at('2026-01-01T00:00')))).toBe('2025-04-28');
+      expect(rule.next(at('2025-04-28T09:00'))).toBeNull();
+      expect(rule.matches(at('2025-03-01T09:00'))).toBe(true);
+    }
+  });
+
+  test('INTERVAL above 1 keeps the phase of DTSTART', () => {
+    const rule = parse('RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;INTERVAL=2;SKIP=FORWARD;BYMONTHDAY=30', '20250301T090000');
+    expect(first(rule, 3).map(fields('islamic-civil'))).toEqual(['M09-30', 'M11-30', 'M01-30']);
+  });
+
+  test.each([
+    ['HEBREW', 'BYMONTHDAY=30'],
+    ['CHINESE', 'BYMONTHDAY=30'],
+    ['INDIAN', 'BYMONTHDAY=31'],
+    ['ISLAMIC', 'BYMONTHDAY=30,10'],
+    ['ISLAMIC', 'BYMONTHDAY=10,20,30;BYHOUR=9,17;BYSETPOS=1,-1'],
+    ['COPTIC', 'BYMONTHDAY=6,20'],
+    ['COPTIC', 'BYMONTHDAY=6,20;BYSETPOS=-1'],
+  ])('%s %s gives the same dates from any DTSTART', (scale, parts) => {
+    for (const freq of ['MONTHLY', 'YEARLY']) {
+      // An occurrence does not depend on DTSTART when INTERVAL is 1 and the rule names its days.
+      const rrule = `RSCALE=${scale};FREQ=${freq};SKIP=FORWARD;${parts}`;
+      const dates = first(parse(rrule, '20200101T090000'), 60);
+      for (let index = 1; index < 50; index++) {
+        const dtstart = dates[index]!.toPlainDateTime().toString({smallestUnit: 'second'}).replace(/[-:]/g, '');
+        const rule = parse(rrule, dtstart);
+        expect(first(rule, 3).map(String)).toEqual(dates.slice(index, index + 3).map(String));
+        expect(String(rule.next(dates[index]!, true))).toBe(String(dates[index]));
+        expect(String(rule.previous(dates[index + 1]!))).toBe(String(dates[index]));
+      }
+    }
+  });
+});
+
 describe('RSCALE sub-daily rules', () => {
   const zones = {
     'America/New_York': ['20250308T200000', '20251101T200000'],

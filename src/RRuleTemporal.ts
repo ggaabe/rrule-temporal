@@ -10075,7 +10075,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     };
     const daysFromAnchor = (pd: Temporal.PlainDate) => anchor.until(pd, {largestUnit: 'days'}).days;
 
-    let step = 0;
+    // SKIP=FORWARD can move a date of the period before DTSTART's onto DTSTART or later. (A week that crosses
+    // the new year needs no such step: yearlyWeekDates() gives its days to the year they fall in.)
+    const firstStep = skip === 'FORWARD' && interval === 1 && (freq === 'MONTHLY' || freq === 'YEARLY') ? -1 : 0;
+    let step = firstStep;
     if (queryLowerBound && count === undefined) {
       const from = localDate(queryLowerBound);
       // SKIP=FORWARD can move a date into the following month or year.
@@ -10085,7 +10088,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           : freq === 'MONTHLY'
             ? anchor.until(from.with({day: 1}), {largestUnit: 'months'}).months - 1
             : Math.floor(daysFromAnchor(from) / (freq === 'WEEKLY' ? 7 : 1));
-      step = Math.max(0, Math.floor(units / interval));
+      step = Math.max(firstStep, Math.floor(units / interval));
     }
     if (freq === 'DAILY' && this.allByDayIsoDays?.length) {
       // INTERVAL can step over every BYDAY weekday, for example in multiples of 7.
