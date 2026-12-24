@@ -9858,8 +9858,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const exact = months.find((month) => month.code === monthCode);
     if (exact) return exact;
     if (this.opts.skip === 'BACKWARD') {
-      const earlier = months.filter((month) => month.code < monthCode);
-      return (earlier.length ? earlier : this.rscaleMonths(calId, this.rscaleYear(calId, year.year - 1))).slice(-1)[0]!;
+      // Only a leap month can be missing, and it follows a month of its year.
+      return months.filter((month) => month.code < monthCode).slice(-1)[0]!;
     }
     if (this.opts.skip === 'FORWARD') {
       return (
@@ -10203,7 +10203,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const daysFromAnchor = (pd: Temporal.PlainDate) => anchor.until(pd, {largestUnit: 'days'}).days;
 
     // SKIP=FORWARD can move a date of the period before DTSTART's onto DTSTART or later. (A week that crosses
-    // the new year needs no such step: yearlyWeekDates() gives its days to the year they fall in.)
+    // the new year needs no such step: yearlyWeekOffsets() gives its days to the year they fall in.)
     const firstStep = skip === 'FORWARD' && interval === 1 && (freq === 'MONTHLY' || freq === 'YEARLY') ? -1 : 0;
     let step = firstStep;
     if (queryLowerBound && count === undefined) {
