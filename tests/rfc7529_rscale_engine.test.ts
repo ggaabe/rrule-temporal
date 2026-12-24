@@ -377,6 +377,16 @@ describe('RSCALE rules that never match', () => {
     expect(() => rule.next(at('2026-01-01T00:00'))).toThrow('Maximum iterations (30) exceeded in all()');
   });
 
+  test.each(['ISLAMIC', 'ISLAMIC-CIVIL', 'COPTIC', 'HEBREW'])('%s ends with the range of Temporal', (rscale) => {
+    // The last day is +275760-09-13, so the last year has only some of its months.
+    const dtstart = Temporal.ZonedDateTime.from('+275755-01-01T09:00[UTC]');
+    const monthly = first(new RRuleTemporal({freq: 'MONTHLY', rscale, byMonthDay: [1], dtstart}), 60);
+    const yearly = new RRuleTemporal({freq: 'YEARLY', rscale, byMonthDay: [1], dtstart}).all(() => true);
+    expect(yearly.slice(0, 60).map(day)).toEqual(monthly.map(day));
+    expect(yearly[yearly.length - 1]!.year).toBe(275760);
+    expect(yearly[yearly.length - 1]!.month).toBeGreaterThan(7);
+  });
+
   test('a rule whose search leaves the range of Temporal ends without an error', () => {
     expect(first(parse('RSCALE=ISLAMIC;FREQ=YEARLY;INTERVAL=1000;BYDAY=MO;BYSETPOS=60'), 1)).toEqual([]);
   });

@@ -9853,7 +9853,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       const months: RscaleMonth[] = [];
       let start = year.start;
       for (let month = 1; start < year.start + year.days; month++) {
-        const first = PolyfillTemporal.PlainDate.from({calendar: calId, year: year.year, month, day: 1});
+        let first: Temporal.PlainDate;
+        try {
+          first = PolyfillTemporal.PlainDate.from({calendar: calId, year: year.year, month, day: 1});
+        } catch {
+          break; // The last year ends outside the range of Temporal
+        }
         months.push({code: first.monthCode, start, days: first.daysInMonth});
         start += first.daysInMonth;
       }
@@ -9882,7 +9887,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   /** The month of a day in `year`, or of the day before or after it. */
   private rscaleMonthOf(calId: string, year: RscaleYear, day: number): RscaleMonth {
     const months = this.rscaleMonths(calId, this.rscaleYearOf(calId, year, day));
-    return months.find((month) => day < month.start + month.days)!;
+    const month = months.find((month) => day < month.start + month.days);
+    if (!month) throw new RangeError('Out-of-bounds date'); // As Temporal does
+    return month;
   }
 
   private rscaleYearOf(calId: string, year: RscaleYear, day: number): RscaleYear {
