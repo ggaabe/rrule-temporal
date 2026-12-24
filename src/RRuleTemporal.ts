@@ -47,7 +47,8 @@ const rscaleCalendars: ReadonlyMap<string, RscaleCalendar> = new Map<string, Rsc
 ]);
 /** The most days a year has in any of these calendars: a Hebrew or Chinese year with a leap month. */
 const RSCALE_MAX_YEAR_DAYS = 385;
-const RSCALE_YEAR_CACHE_SIZE = 1000;
+/** Holds the years of a search that runs into the default maxIterations, so that repeating it is cheap. */
+const RSCALE_YEAR_CACHE_SIZE = 10_100;
 
 /** A month or year of an RSCALE calendar, by its first epoch day. */
 interface RscaleSpan {
@@ -59,7 +60,9 @@ interface RscaleMonth extends RscaleSpan {
 }
 interface RscaleYear extends RscaleSpan {
   readonly year: number;
-  months?: RscaleMonth[];
+  /** The codes and lengths of its months. Years share the codes, because a search can load 10,000 years. */
+  monthCodes?: readonly string[];
+  monthDays?: readonly number[];
 }
 
 const allowedFreqSet = new Set<string>(allowedFreq);
@@ -1081,6 +1084,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private yearlyDaysNeverMatchCache?: boolean;
   private static readonly rscaleCalendarSupport: Record<string, boolean> = {};
   private static readonly rscaleYearCache = new Map<string, RscaleYear>();
+  private static readonly rscaleMonthCodes = new Map<string, readonly string[]>();
 
   /**
    * Normalize a ZonedDateTime to the polyfill implementation.
@@ -9842,29 +9846,40 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!entry) {
       const first = this.startOfYear(calId, year);
       entry = {year, start: this.rscaleEpochDay(first), days: first.daysInYear};
-      if (cache.size >= RSCALE_YEAR_CACHE_SIZE) cache.clear();
+      if (cache.size >= RSCALE_YEAR_CACHE_SIZE) cache.delete(cache.keys().next().value!); // The oldest
       cache.set(key, entry);
     }
     return entry;
   }
 
   private rscaleMonths(calId: string, year: RscaleYear): RscaleMonth[] {
-    if (!year.months) {
-      const months: RscaleMonth[] = [];
-      let start = year.start;
-      for (let month = 1; start < year.start + year.days; month++) {
+    if (!year.monthDays) {
+      const codes: string[] = [];
+      const lengths: number[] = [];
+      let days = 0;
+      for (let month = 1; days < year.days; month++) {
         let first: Temporal.PlainDate;
         try {
           first = PolyfillTemporal.PlainDate.from({calendar: calId, year: year.year, month, day: 1});
         } catch {
           break; // The last year ends outside the range of Temporal
         }
-        months.push({code: first.monthCode, start, days: first.daysInMonth});
-        start += first.daysInMonth;
+        codes.push(first.monthCode);
+        lengths.push(first.daysInMonth);
+        days += first.daysInMonth;
       }
-      year.months = months;
+      const shared = RRuleTemporal.rscaleMonthCodes;
+      const key = codes.join();
+      if (!shared.has(key)) shared.set(key, codes);
+      year.monthCodes = shared.get(key);
+      year.monthDays = lengths;
     }
-    return year.months;
+    let start = year.start;
+    return year.monthDays.map((days, index) => {
+      const month = {code: year.monthCodes![index]!, start, days};
+      start += days;
+      return month;
+    });
   }
 
   private rscaleMonth(calId: string, year: RscaleYear, monthCode: string): RscaleMonth | null {
