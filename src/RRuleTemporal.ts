@@ -9894,18 +9894,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return PolyfillTemporal.PlainDate.from({calendar: calId, year, month: 1, day: 1});
   }
 
-  private rscaleFirstWeekStart(calId: string, year: number, wkst: number): Temporal.PlainDate {
-    // Analogous to ISO: the week containing month=1 day=4 is week 1
-    const jan4 = PolyfillTemporal.PlainDate.from({calendar: calId, year, month: 1, day: 4});
-    const delta = (jan4.dayOfWeek - wkst + 7) % 7;
-    return jan4.subtract({days: delta});
-  }
-
-  private rscaleLastWeekCount(calId: string, year: number, wkst: number): number {
-    const firstWeekStart = this.rscaleFirstWeekStart(calId, year, wkst);
-    return this.rscaleFirstWeekStart(calId, year + 1, wkst).since(firstWeekStart).days / 7;
-  }
-
   /**
    * Convert an ambient date into polyfill space for RSCALE math. Only dates cross over: the two
    * implementations can disagree on the offset of a zone in distant years.
@@ -9940,11 +9928,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!list || list.length === 0) return true;
     const wkst = this.rscaleWeekStartDay;
     // A week belongs to the year that has at least four of its days, so the one with its fourth day
-    const weekStart = pd.subtract({days: (pd.dayOfWeek - wkst + 7) % 7});
-    const weekYear = weekStart.add({days: 3}).year;
-    const firstStart = this.rscaleFirstWeekStart(calId, weekYear, wkst);
-    const lastWeek = this.rscaleLastWeekCount(calId, weekYear, wkst);
-    const idx = Math.floor(pd.since(firstStart).days / 7) + 1;
+    const weekStart = this.rscaleEpochDay(pd) - ((pd.dayOfWeek - wkst + 7) % 7);
+    const {start, days} = this.rscaleYearOf(calId, this.rscaleYear(calId, pd.year), weekStart + 3);
+    const firstWeekOf = (yearStart: number) => yearStart + firstWeekOffset(isoDayOfWeekOfEpochDay(yearStart), wkst);
+    const firstStart = firstWeekOf(start);
+    const lastWeek = (firstWeekOf(start + days) - firstStart) / 7;
+    const idx = (weekStart - firstStart) / 7 + 1;
     return list.some((wn) => (wn > 0 ? idx === wn : idx === lastWeek + wn + 1));
   }
 

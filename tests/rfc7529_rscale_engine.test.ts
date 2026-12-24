@@ -344,6 +344,7 @@ describe('RSCALE rules that never match', () => {
     'RSCALE=INDIAN;FREQ=MONTHLY;BYDAY=MO;BYSETPOS=6',
     'RSCALE=ISLAMIC;FREQ=WEEKLY;BYDAY=MO;BYSETPOS=3',
     'RSCALE=ISLAMIC;FREQ=YEARLY;BYYEARDAY=1,2,3;BYMONTHDAY=9',
+    'RSCALE=ISLAMIC-CIVIL;FREQ=WEEKLY;BYWEEKNO=52;BYDAY=MO,TU,WE,TH,FR,SA,SU',
   ];
 
   test.each(never)('%s ends at maxIterations or at UNTIL', (rrule) => {
