@@ -1095,7 +1095,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         this.outputConstructorFastPathAvailable = false;
       }
     }
-    return outputConstructor.from((date ?? new Temporal.ZonedDateTime(epochNanoseconds, timeZone, calendar)).toString());
+    return outputConstructor.from(
+      (date ?? new Temporal.ZonedDateTime(epochNanoseconds, timeZone, calendar)).toString(),
+    );
   }
 
   private toPublicDates(dates: PolyfillZonedDateTime[]): TOutput[] {
