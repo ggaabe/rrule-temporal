@@ -24,6 +24,15 @@ describe('RSCALE calendars', () => {
     expect(dates('ISLAMIC-TBLA')).not.toEqual(dates('ISLAMIC-CIVIL'));
   });
 
+  test('ISLAMICC is the deprecated name of ISLAMIC-CIVIL (RFC 7529 section 5)', () => {
+    const rule = parse('RSCALE=islamicc;FREQ=YEARLY;SKIP=BACKWARD;BYYEARDAY=355');
+    const civil = parse('RSCALE=ISLAMIC-CIVIL;FREQ=YEARLY;SKIP=BACKWARD;BYYEARDAY=355');
+    expect(first(rule, 20).map(String)).toEqual(first(civil, 20).map(String));
+    // Like ISLAMIC, the name is printed as it was given.
+    expect(rule.toString()).toContain('RRULE:RSCALE=ISLAMICC;');
+    expect(new RRuleTemporal({rruleString: rule.toString()}).toString()).toBe(rule.toString());
+  });
+
   test('BYMONTH=13 is a month of COPTIC only', () => {
     expect(parse('RSCALE=COPTIC;FREQ=YEARLY;BYMONTH=13').options().byMonth).toEqual([13]);
     expect(parse('RSCALE=ISLAMIC;FREQ=YEARLY;BYMONTH=9,13').options().byMonth).toEqual([9]);

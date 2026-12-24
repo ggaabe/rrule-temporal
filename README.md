@@ -238,6 +238,7 @@ This library implements the iCalendar RSCALE and SKIP extensions described in RF
 | ISLAMIC            | Hijri calendar, Umm al-Qura (same as ISLAMIC-UMALQURA) |
 | ISLAMIC-UMALQURA   | Hijri calendar, Umm al-Qura      |
 | ISLAMIC-CIVIL      | Hijri calendar, arithmetic, civil (Friday) epoch |
+| ISLAMICC           | Deprecated name of ISLAMIC-CIVIL |
 | ISLAMIC-TBLA       | Hijri calendar, arithmetic, astronomical (Thursday) epoch |
 | COPTIC             | Coptic calendar, 13 months       |
 

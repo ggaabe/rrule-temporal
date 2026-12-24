@@ -40,6 +40,8 @@ const rscaleCalendars: ReadonlyMap<string, RscaleCalendar> = new Map<string, Rsc
   ['ISLAMIC', {id: 'islamic-umalqura', months: 12, monthDays: 30, skipYearDay: true}],
   ['ISLAMIC-UMALQURA', {id: 'islamic-umalqura', months: 12, monthDays: 30, skipYearDay: true}],
   ['ISLAMIC-CIVIL', {id: 'islamic-civil', months: 12, monthDays: 30, skipYearDay: true}],
+  // The deprecated CLDR name of islamic-civil (RFC 7529 section 5).
+  ['ISLAMICC', {id: 'islamic-civil', months: 12, monthDays: 30, skipYearDay: true}],
   ['ISLAMIC-TBLA', {id: 'islamic-tbla', months: 12, monthDays: 30, skipYearDay: true}],
   ['COPTIC', {id: 'coptic', months: 13, monthDays: 30, skipYearDay: true}],
 ]);
