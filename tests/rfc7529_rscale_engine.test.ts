@@ -369,9 +369,18 @@ describe('RSCALE BYWEEKNO weeks that cross a new year', () => {
       .between(at(from, 'America/New_York'), at(to, 'America/New_York'))
       .map(day);
 
-  test('after a leap year', () => {
-    const rrule = 'RSCALE=COPTIC;FREQ=YEARLY;SKIP=FORWARD;BYWEEKNO=52;BYDAY=WE,SU,MO;BYSETPOS=4,8';
-    expect(between(rrule, '19970106T170000', '2011-08-01T00:00', '2011-10-01T00:00')).toEqual(['2011-09-11']);
+  test('week 1 has the fourth day of the week in the new year', () => {
+    // 1 Tout 1725 is Thursday 2008-09-11, so the week of Monday 2008-09-08 has just four days in 1725.
+    const rrule = 'RSCALE=COPTIC;FREQ=WEEKLY;BYWEEKNO=1;BYDAY=MO,SU';
+    const dates = between(rrule, '20030101T090000', '2008-08-15T00:00', '2008-10-15T00:00');
+    expect(dates).toEqual(['2008-09-08', '2008-09-14']);
+  });
+
+  test('before a leap year', () => {
+    // 1 Tout 1727 is Saturday 2010-09-11, so that weekend is in the last week of 1726, its week 52.
+    const rrule = 'RSCALE=COPTIC;FREQ=YEARLY;BYWEEKNO=52;BYDAY=SU,SA';
+    const dates = between(rrule, '20050101T090000', '2010-08-15T00:00', '2010-10-15T00:00');
+    expect(dates).toEqual(['2010-09-11', '2010-09-12']);
   });
 
   test('before a year of another length', () => {
