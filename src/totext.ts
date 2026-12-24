@@ -626,6 +626,11 @@ function list(arr: (string | number)[], mapFn: (x: string | number) => string = 
   return mapped.slice(0, -1).join(', ') + ` ${final} ` + mapped[mapped.length - 1];
 }
 
+function numberedMonth(month: string | number, locale: LocaleData): string {
+  const {singular} = locale.units.month;
+  return singular === '月' ? `${month}${singular}` : `${singular} ${month}`;
+}
+
 function formatByDayToken(tok: string | number, locale: LocaleData): string {
   if (typeof tok === 'number') return tok.toString();
   const m = tok.toUpperCase().match(byDayTokenRegex);
@@ -786,7 +791,13 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
   if (byMonth) {
     parts.push(
       data.words.in,
-      list(byMonth, (m) => data.monthNames[(m as number) - 1]!, data.words.and),
+      // monthNames are Gregorian; another calendar's months are named by number ("month 9", "month 5L")
+      list(
+        byMonth,
+        (m) =>
+          opts.rscale && opts.rscale !== 'GREGORIAN' ? numberedMonth(m, data) : data.monthNames[(m as number) - 1]!,
+        data.words.and,
+      ),
     );
   }
 
