@@ -304,6 +304,83 @@ describe('SKIP and a BYYEARDAY that the year does not have (RFC 7529 section 4.1
   });
 });
 
+describe('RSCALE BYSETPOS at the last position that a period can have', () => {
+  const week = 'MO,TU,WE,TH,FR,SA,SU';
+  test.each([
+    // Weeks and months of the greatest length
+    ['RSCALE=ISLAMIC;FREQ=WEEKLY;BYDAY=TU,TH,FR', 3],
+    ['RSCALE=COPTIC;FREQ=MONTHLY;BYDAY=MO', 5],
+    ['RSCALE=COPTIC;FREQ=MONTHLY;SKIP=FORWARD;BYDAY=MO', 5],
+    [`RSCALE=ISLAMIC;FREQ=MONTHLY;BYDAY=${week}`, 30],
+    [`RSCALE=INDIAN;FREQ=MONTHLY;BYDAY=${week}`, 31],
+    ['RSCALE=ISLAMIC;FREQ=MONTHLY;SKIP=BACKWARD;BYMONTHDAY=1,-30', 2],
+    // 355 and 366 days, and the 385 of a Hebrew leap year that begins on a Monday
+    [`RSCALE=ISLAMIC;FREQ=YEARLY;BYDAY=${week}`, 355],
+    [`RSCALE=COPTIC;FREQ=YEARLY;BYDAY=${week}`, 366],
+    [`RSCALE=HEBREW;FREQ=YEARLY;BYDAY=${week}`, 385],
+    ['RSCALE=HEBREW;FREQ=YEARLY;BYDAY=MO', 55],
+    // 13 months
+    ['RSCALE=HEBREW;FREQ=YEARLY;BYMONTHDAY=1', 13],
+    ['RSCALE=COPTIC;FREQ=YEARLY;SKIP=FORWARD;BYMONTHDAY=1', 13],
+  ])('%s has position %i', (rrule, last) => {
+    for (const [hours, size] of [
+      ['', last],
+      [';BYHOUR=0,9,23', 3 * last],
+    ] as const) {
+      if (size > 400) continue; // Runs into maxCandidateEvaluations
+      const dates = (position: number, count: number) =>
+        first(parse(`${rrule}${hours};BYSETPOS=${position}`), count).map(minute);
+      // In a period of that size, position n is also -1, and -n is also 1.
+      expect(dates(-1, 60)).toEqual(expect.arrayContaining(dates(size, 2)));
+      expect(dates(1, 60)).toEqual(expect.arrayContaining(dates(-size, 2)));
+      expect(() => dates(size + 1, 1)).toThrow('Maximum');
+    }
+  });
+
+  test('the longest year is found with a low maxIterations too', () => {
+    const rule = new RRuleTemporal({
+      rruleString:
+        'DTSTART:20250101T090000Z\nRRULE:RSCALE=HEBREW;FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=385;COUNT=1',
+      maxIterations: 100,
+    });
+    expect(rule.all().map(fields('hebrew'))).toEqual(['M12-29']);
+  });
+
+  test('dates of the independent review', () => {
+    const month = parse(
+      'RSCALE=COPTIC;FREQ=MONTHLY;SKIP=FORWARD;BYDAY=MO;BYSETPOS=5',
+      '20050623T000000',
+      'America/New_York',
+    );
+    expect(first(month, 2).map(day)).toEqual(['2005-09-05', '2005-10-10']);
+    const weekly = parse(
+      'RSCALE=COPTIC;FREQ=WEEKLY;BYDAY=FR,TU,TH;BYHOUR=0,23,9;BYSETPOS=14,8',
+      '20100223T000000',
+      'America/New_York',
+    );
+    expect(first(weekly, 2).map(minute)).toEqual(['2010-02-26T09:00', '2010-03-05T09:00']);
+  });
+});
+
+describe('RSCALE BYWEEKNO weeks that cross a new year', () => {
+  // Such a week depends on the length of the year before or after.
+  const between = (rrule: string, dtstart: string, from: string, to: string) =>
+    parse(rrule, dtstart, 'America/New_York')
+      .between(at(from, 'America/New_York'), at(to, 'America/New_York'))
+      .map(day);
+
+  test('after a leap year', () => {
+    const rrule = 'RSCALE=COPTIC;FREQ=YEARLY;SKIP=FORWARD;BYWEEKNO=52;BYDAY=WE,SU,MO;BYSETPOS=4,8';
+    expect(between(rrule, '19970106T170000', '2011-08-01T00:00', '2011-10-01T00:00')).toEqual(['2011-09-11']);
+  });
+
+  test('before a year of another length', () => {
+    const rrule = 'RSCALE=HEBREW;FREQ=YEARLY;SKIP=BACKWARD;BYWEEKNO=-51,-1;BYDAY=WE';
+    const dates = between(rrule, '20030909T090000', '2004-08-15T00:00', '2004-10-15T00:00');
+    expect(dates).toEqual(['2004-09-08', '2004-10-13']);
+  });
+});
+
 describe('RSCALE clock changes', () => {
   // Apia had no 30 December 2011, a Friday. Lord Howe's clocks go back by 30 minutes on 7 April 2024.
   test.each([
