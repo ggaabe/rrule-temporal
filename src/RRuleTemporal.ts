@@ -10177,7 +10177,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       this.toRscaleDate(zdt.withTimeZone(this.generationTimeZone).toPlainDate(), calId);
     const seed = this.toRscaleDate(start.toPlainDate(), calId);
     const untilDay = until && this.rscaleEpochDay(localDate(until));
-    const lowerDay = this.rscaleEpochDay(localDate(queryLowerBound ?? start));
+    const from = localDate(queryLowerBound ?? start);
+    const lowerDay = this.rscaleEpochDay(from);
 
     // Every period is a whole number of units after DTSTART's own, whatever INTERVAL and the query are.
     const anchor =
@@ -10186,6 +10187,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         : freq === 'WEEKLY'
           ? seed.subtract({days: (seed.dayOfWeek - this.rscaleWeekStartDay + 7) % 7})
           : seed;
+    const anchorDay = this.rscaleEpochDay(anchor);
     const periodStart = (step: number): Temporal.PlainDate | RscaleYear | null => {
       const units = step * interval;
       try {
@@ -10197,8 +10199,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       }
     };
     // SKIP=BACKWARD can move a date to the day before its period.
-    const earliestDay = (first: Temporal.PlainDate | RscaleYear): number =>
-      'start' in first ? first.start - 1 : this.rscaleEpochDay(first) - (freq === 'MONTHLY' ? 1 : 0);
+    const earliestDay = (first: Temporal.PlainDate | RscaleYear, step: number): number => {
+      if ('start' in first) return first.start - 1;
+      if (freq === 'MONTHLY') return this.rscaleEpochDay(first) - 1;
+      return anchorDay + step * interval * (freq === 'WEEKLY' ? 7 : 1);
+    };
     const maxIterationsError = () => new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
     const daysFromAnchor = (pd: Temporal.PlainDate) => anchor.until(pd, {largestUnit: 'days'}).days;
 
@@ -10207,7 +10212,6 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const firstStep = skip === 'FORWARD' && interval === 1 && (freq === 'MONTHLY' || freq === 'YEARLY') ? -1 : 0;
     let step = firstStep;
     if (queryLowerBound && count === undefined) {
-      const from = localDate(queryLowerBound);
       // SKIP=FORWARD can move a date into the following month or year.
       const units =
         freq === 'YEARLY'
@@ -10230,8 +10234,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       Boolean(bySetPos) && interval === 1 && skip !== 'OMIT' && (freq === 'MONTHLY' || freq === 'YEARLY');
     if (this.rscaleNeverMatches()) {
       // The search would end at UNTIL or at the end of Temporal's range, or else at this period.
-      const last = periodStart(step + this.maxIterations);
-      if (last && (untilDay === undefined || earliestDay(last) <= untilDay)) throw maxIterationsError();
+      const lastStep = step + this.maxIterations;
+      const last = periodStart(lastStep);
+      if (last && (untilDay === undefined || earliestDay(last, lastStep) <= untilDay)) throw maxIterationsError();
       return finish();
     }
     let held: Temporal.ZonedDateTime[] = [];
@@ -10245,7 +10250,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     for (let iteration = 1; ; iteration++) {
       const first = periodStart(step);
       if (!first) break;
-      const earliest = earliestDay(first);
+      const earliest = earliestDay(first, step);
       if (held.length) {
         held = sortedUniqueDates(held);
         while (held.length) {
