@@ -18,6 +18,23 @@ export const weekdayToIsoDay: Record<Weekday, number> = {
   SU: 7,
 };
 
+/**
+ * RSCALE values (CLDR calendar names) that the non-Gregorian engine generates, with the Temporal
+ * calendar of each and its highest regular month number.
+ */
+const rscaleCalendars: ReadonlyMap<string, {readonly id: string; readonly months: number}> = new Map([
+  ['CHINESE', {id: 'chinese', months: 12}],
+  ['HEBREW', {id: 'hebrew', months: 12}],
+  ['INDIAN', {id: 'indian', months: 12}],
+  // Temporal has no calendar for CLDR's unqualified "islamic", which leaves the variant open.
+  // Umm al-Qura is the one java.time resolves the same name to.
+  ['ISLAMIC', {id: 'islamic-umalqura', months: 12}],
+  ['ISLAMIC-UMALQURA', {id: 'islamic-umalqura', months: 12}],
+  ['ISLAMIC-CIVIL', {id: 'islamic-civil', months: 12}],
+  ['ISLAMIC-TBLA', {id: 'islamic-tbla', months: 12}],
+  ['COPTIC', {id: 'coptic', months: 13}],
+]);
+
 const allowedFreqSet = new Set<string>(allowedFreq);
 const allowedWeekdaysSet = new Set<string>(allowedWeekdays);
 const byDayTokenRegex = new RegExp(`^([+-]?\\d{1,2})?(${allowedWeekdays.join('|')})$`);
@@ -1310,6 +1327,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!allowedFreqSet.has(opts.freq)) {
       throw new Error(`Invalid FREQ value: ${opts.freq}`);
     }
+    opts.rscale = opts.rscale?.toUpperCase();
     opts.byDay = this.sanitizeByDay(opts.byDay);
     if (opts.wkst) {
       const wkst = opts.wkst.toUpperCase();
@@ -1320,12 +1338,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
     // BYMONTH can include strings (e.g., "5L") under RFC 7529; keep tokens as-is.
     if (opts.byMonth) {
-      // Split into numeric and string tokens; sanitize numeric to 1..12 to preserve existing behavior for Gregorian
+      // Split into numeric and string tokens; a numeric month must be one of the RSCALE calendar's (Coptic has 13)
       const numeric = opts.byMonth.filter((v): v is number => typeof v === 'number');
       const stringy = opts.byMonth
         .filter((v): v is string => typeof v === 'string')
         .map((value) => value.toUpperCase());
-      const sanitizedNum = this.sanitizeNumericArray(numeric, 1, 12, false, false) ?? [];
+      const lastMonth = (opts.rscale && rscaleCalendars.get(opts.rscale)?.months) || 12;
+      const sanitizedNum = this.sanitizeNumericArray(numeric, 1, lastMonth, false, false) ?? [];
       const merged = [...new Set<number | string>([...sanitizedNum, ...stringy])];
       opts.byMonth = merged.length > 0 ? merged : undefined;
     }
@@ -1458,9 +1477,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   private get generationTimeZone(): string {
-    return this.opts.rscale && ['CHINESE', 'HEBREW', 'INDIAN'].includes(this.opts.rscale)
-      ? this.tzid
-      : this.originalDtstart.timeZoneId;
+    return this.getRscaleCalendarId() ? this.tzid : this.originalDtstart.timeZoneId;
   }
 
   private timeOfDayNanoseconds(date: Temporal.ZonedDateTime): number {
@@ -7463,8 +7480,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return this.applyCountLimitAndMergeRDates(dates, iterator);
     }
 
-    // RSCALE non-Gregorian engines (Chinese, Hebrew, Indian) for YEARLY/MONTHLY/WEEKLY
-    if (this.opts.rscale && ['CHINESE', 'HEBREW', 'INDIAN'].includes(this.opts.rscale)) {
+    // RSCALE non-Gregorian engine for YEARLY/MONTHLY/WEEKLY, and for the parts that count in its calendar
+    if (this.getRscaleCalendarId()) {
       if (
         ['YEARLY', 'MONTHLY', 'WEEKLY'].includes(this.opts.freq) ||
         !!this.opts.byYearDay ||
@@ -9634,20 +9651,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.sortedUniqueDateCandidates(occs);
   }
 
-  // ===== RSCALE (non-Gregorian) support: Chinese and Hebrew =====
+  // ===== RSCALE (non-Gregorian) support =====
+  /** The Temporal calendar of a non-Gregorian RSCALE, or null when the rule is generated in the Gregorian calendar. */
   private getRscaleCalendarId(): string | null {
-    const map: Record<string, string> = {
-      GREGORIAN: 'gregory',
-      CHINESE: 'chinese',
-      HEBREW: 'hebrew',
-      INDIAN: 'indian',
-    };
-    const r = this.opts.rscale?.toUpperCase() || '';
-    return map[r] || null;
+    return (this.opts.rscale && rscaleCalendars.get(this.opts.rscale)?.id) || null;
   }
 
   private assertRscaleCalendarSupported(calId: string) {
-    if (calId === 'gregory' || calId === 'iso8601') return;
     const cached = RRuleTemporal.rscaleCalendarSupport[calId];
     if (cached === true) return;
     if (cached === false) {
