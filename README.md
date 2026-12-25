@@ -227,6 +227,9 @@ explicitly adjust invalid calendar dates as described below.
 
 This library implements the iCalendar RSCALE and SKIP extensions described in RFC 7529 for defining recurrence rules in non‑Gregorian calendars and for controlling how invalid dates are handled.
 
+- Spec: RFC 7529 — Non‑Gregorian Recurrence Rules in iCalendar
+  https://www.rfc-editor.org/rfc/rfc7529.html
+
 ### Supported Calendars
 
 | Calendar | Description                      |
@@ -246,9 +249,6 @@ Hijri calendars:
 - `RSCALE=ISLAMIC` means Umm al-Qura. CLDR leaves the variant of the plain name open; `java.time` resolves it the same way.
 - Umm al-Qura months are tabulated for AH 1300 to 1600 (1882 to 2174). Outside those years the civil calendar is used.
 - All of these dates are calculated. Where a month begins with a local moon sighting, the observed date can differ, usually by a day.
-
-- Spec: RFC 7529 — Non‑Gregorian Recurrence Rules in iCalendar
-  https://www.rfc-editor.org/rfc/rfc7529.html
 
 What RSCALE does:
 - Extends `RRULE` with `RSCALE=<calendar>` to choose the calendar used for recurrence generation while keeping DTSTART/RECURRENCE‑ID/RDATE/EXDATE in Gregorian.
@@ -276,9 +276,11 @@ Leap months and BYMONTH:
   - Numeric months without `L` (e.g., `5`) match the regular month (e.g., `monthCode=M05`).
 
 Supported RSCALE coverage in this library:
-- Frequencies: all of them, in every non‑Gregorian calendar above. The points below are about these calendars. `RSCALE=GREGORIAN` rules are generated like rules without `RSCALE`, apart from `SKIP`.
+- Frequencies: all of them, in every non‑Gregorian calendar above. The points below are about these calendars.
+  - `RSCALE=GREGORIAN` rules with `FREQ=DAILY`, `WEEKLY`, `MONTHLY` or `YEARLY` are generated like rules without `RSCALE`, apart from `SKIP`.
+  - `HOURLY`, `MINUTELY` and `SECONDLY` rules with `BY*` parts can give other times with `RSCALE=GREGORIAN` than without it. For example, with `DTSTART` at 01:30, `FREQ=HOURLY;BYDAY=TU` gives 00:30, 01:30 and so on, but 00:00, 01:00 and so on with `RSCALE=GREGORIAN`.
 - Constraints: `BYMONTH` (including leap tokens), `BYMONTHDAY`, `BYDAY` (weekday tokens; ordinal support at monthly/yearly levels), `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`. They expand or limit as in the table of RFC 5545 section 3.3.10. For example, `BYDAY` limits the days of `BYMONTHDAY`, after `SKIP` has moved them.
-- `MONTHLY`: `BYYEARDAY` and `BYWEEKNO` are ignored. RFC 5545 does not allow them there, and `strict` rejects them.
+- `MONTHLY` ignores `BYYEARDAY` and `BYWEEKNO`, and `WEEKLY` ignores `BYMONTHDAY`. RFC 5545 does not allow these combinations, and `strict` rejects them.
 - `DAILY`: `BYMONTH`, `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO` and `BYDAY` select days in the RSCALE calendar, and `BYHOUR`/`BYMINUTE`/`BYSECOND` expand each one.
 - Sub‑daily (`HOURLY`, `MINUTELY`, `SECONDLY`):
   - Every `INTERVAL` step of elapsed time since `DTSTART` that falls on a selected day is an occurrence, so `FREQ=HOURLY;BYMONTH=9` gives every hour of the month.
