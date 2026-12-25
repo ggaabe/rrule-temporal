@@ -48,7 +48,8 @@ interface RscaleYear {
 
 /**
  * The calendar library can throw a RangeError for some years inside the range of Temporal, because the Intl data
- * of the runtime does. A rule leaves out what it cannot calculate and goes on.
+ * of the runtime does. A rule leaves out what it cannot calculate and goes on. From about the year 68,446 it reports
+ * a TypeError ("Internal error. Icu error.") for the Chinese calendar instead, which is thrown on purpose.
  */
 function calculatedOr<T, U>(calculate: () => T, otherwise: U): T | U {
   try {
