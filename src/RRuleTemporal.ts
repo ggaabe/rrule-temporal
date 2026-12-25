@@ -9965,9 +9965,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   /** Calendar arithmetic stays in the pinned polyfill; the dates it finds are built in the ambient Temporal. */
-  private rscaleDate(epochDay: number): Temporal.PlainDate {
+  private rscaleDate(epochDay: number, calendar?: string): Temporal.PlainDate {
     const {year, month} = gregorianYearMonthOfEpochDay(epochDay);
-    return new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1);
+    return new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1, calendar);
   }
 
   private rscaleMatchesByYearDay(pd: Temporal.PlainDate): boolean {
@@ -10256,6 +10256,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const work = this.createCandidateWorkBudget();
     const start = this.originalDtstart;
     const {freq, interval = 1, until, count, bySetPos, skip} = this.opts;
+    // The dates are ISO dates, except that DAILY rules without a numbered day or week keep DTSTART's calendar.
+    const {byMonthDay, byYearDay, byWeekNo} = this.opts;
+    const outputCalendar = freq === 'DAILY' && !byMonthDay && !byYearDay && !byWeekNo ? start.calendarId : undefined;
     const finish = () => this.applyCountLimitAndMergeRDates(dates, iterator);
     if (!this.addDtstartIfNeeded(dates, iterator)) return finish();
 
@@ -10387,7 +10390,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (
         days.length &&
         !this.visitPeriodCandidates(
-          days.map((day) => this.rscaleDate(day)),
+          days.map((day) => this.rscaleDate(day, outputCalendar)),
           visit,
           queryLowerBound ?? start,
           until,

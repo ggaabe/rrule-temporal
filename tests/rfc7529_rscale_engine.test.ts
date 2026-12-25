@@ -1,5 +1,5 @@
 import {PolyfillTemporal, Temporal} from '../src/temporal-impl';
-import {RRuleTemporal} from '../src';
+import {type Freq, RRuleTemporal, type RRuleOptions} from '../src';
 
 const parse = (rrule: string, dtstart = '20250101T090000', tz = 'Africa/Cairo') =>
   new RRuleTemporal({rruleString: `DTSTART;TZID=${tz}:${dtstart}\nRRULE:${rrule}`});
@@ -12,6 +12,7 @@ const fields = (calendar: string) => (date: Temporal.ZonedDateTime) => {
   const pd = PolyfillTemporal.PlainDate.from(date.toPlainDate().toString()).withCalendar(calendar);
   return `${pd.monthCode}-${pd.day}`;
 };
+type ManualParts = Exclude<RRuleOptions, {rruleString: string}>;
 
 describe('RSCALE calendars', () => {
   test('ISLAMIC is Umm al-Qura, and names are case-insensitive', () => {
@@ -250,6 +251,52 @@ describe('RSCALE time zone', () => {
       '2025-01-31T02:00:00+13:00[Pacific/Auckland]',
       '2025-03-01T02:00:00+13:00[Pacific/Auckland]',
     ]);
+  });
+});
+
+describe('RSCALE calendar of the returned dates', () => {
+  const calendars = (freq: Freq, parts: Partial<ManualParts>, calendar: string, rscale: string) => {
+    const dtstart = at('2025-01-01T09:00').withCalendar(calendar);
+    const rule = new RRuleTemporal({freq, ...parts, rscale, dtstart});
+    const dates = [
+      ...first(rule, 2),
+      rule.next(at('2025-02-01T00:00'))!,
+      rule.previous(at('2027-01-01T00:00'))!,
+      ...rule.between(at('2025-02-01T00:00'), at('2025-02-20T00:00')),
+    ];
+    return [...new Set(dates.map((date) => date.calendarId))];
+  };
+
+  describe.each(['hebrew', 'islamic-civil', 'gregory', 'iso8601'])('DTSTART in %s', (calendar) => {
+    test.each([
+      ['YEARLY', {}, 'iso8601'],
+      ['YEARLY', {byMonth: [5], byMonthDay: [3]}, 'iso8601'],
+      ['MONTHLY', {}, 'iso8601'],
+      ['MONTHLY', {byMonthDay: [3]}, 'iso8601'],
+      ['WEEKLY', {}, 'iso8601'],
+      ['WEEKLY', {byDay: ['MO']}, 'iso8601'],
+      ['DAILY', {}, calendar],
+      ['DAILY', {byDay: ['MO']}, calendar],
+      ['DAILY', {byMonth: [5]}, calendar],
+      ['DAILY', {byHour: [9, 17], bySetPos: [-1]}, calendar],
+      ['DAILY', {byMonthDay: [3]}, 'iso8601'],
+      ['DAILY', {byYearDay: [150]}, 'iso8601'],
+      ['DAILY', {byWeekNo: [20]}, 'iso8601'],
+      ['HOURLY', {}, calendar],
+      ['HOURLY', {byDay: ['MO']}, calendar],
+      ['HOURLY', {byMonthDay: [3]}, calendar],
+      ['MINUTELY', {interval: 30}, calendar],
+      ['SECONDLY', {interval: 1800}, calendar],
+    ] as [Freq, Partial<ManualParts>, string][])('%s %j', (freq, parts, expected) => {
+      expect(calendars(freq, parts, calendar, 'HEBREW')).toEqual([expected]);
+      expect(calendars(freq, parts, calendar, 'ISLAMIC')).toEqual([expected]);
+    });
+  });
+
+  test('DAILY keeps the calendar fields of DTSTART', () => {
+    const dtstart = Temporal.ZonedDateTime.from('2025-01-01T09:00[UTC][u-ca=hebrew]');
+    const [, second] = first(new RRuleTemporal({freq: 'DAILY', rscale: 'HEBREW', dtstart}), 2);
+    expect([second!.year, second!.monthCode, second!.day]).toEqual([5785, 'M04', 2]);
   });
 });
 
