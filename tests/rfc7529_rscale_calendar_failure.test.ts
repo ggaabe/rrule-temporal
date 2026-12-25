@@ -4,12 +4,12 @@ import {PolyfillTemporal} from '../src/temporal-impl';
 // The calendar library reads the Chinese calendar from Intl. With Bun 1.5.0 it cannot calculate the years 2056 and
 // 2057 (2056-02-15 to 2058-01-23), nor the length of 2055. It fails in the same way when Intl refuses two months of 2057.
 const {formatToParts} = Intl.DateTimeFormat.prototype;
-const refuse2057 = () =>
+const refuse = (year: number) =>
   vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockImplementation(function (
     this: Intl.DateTimeFormat,
     date,
   ) {
-    const refused = Number(date) >= Date.UTC(2057, 5, 1) && Number(date) < Date.UTC(2057, 7, 1);
+    const refused = Number(date) >= Date.UTC(year, 5, 1) && Number(date) < Date.UTC(year, 7, 1);
     if (refused && this.resolvedOptions().calendar === 'chinese') throw new RangeError();
     return formatToParts.call(this, date);
   });
@@ -17,13 +17,15 @@ const refuse2057 = () =>
 const parse = (rrule: string) =>
   new RRuleTemporal({rruleString: `DTSTART;TZID=Asia/Shanghai:20250129T090000\nRRULE:RSCALE=CHINESE;${rrule}`});
 const day = (date: Temporal.ZonedDateTime | null) => date?.toPlainDate().toString() ?? null;
-const between = (rrule: string) =>
-  parse(rrule).between(new Date('2055-01-01T00:00:00Z'), new Date('2060-01-01T00:00:00Z')).map(day);
+const between = (rrule: string, first = 2055) =>
+  parse(rrule)
+    .between(new Date(Date.UTC(first, 0)), new Date(Date.UTC(first + 5, 0)))
+    .map(day);
 const newYears = ['2055-01-28', '2058-01-24', '2059-02-12'];
 
 describe('RSCALE years that the calendar library cannot calculate', () => {
   beforeEach(() => {
-    refuse2057();
+    refuse(2057);
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -85,18 +87,25 @@ describe('RSCALE years that the calendar library cannot calculate', () => {
     expect(day(rule.next(new Date('2059-03-20T00:00:00Z')))).toBe('2059-04-12');
   });
 
+  test('UNTIL just after them does not end the rule too early', () => {
+    const rruleString =
+      'DTSTART;TZID=Asia/Shanghai:20510209T090000\nRRULE:RSCALE=CHINESE;FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;UNTIL=20580201T000000Z';
+    expect(new RRuleTemporal({rruleString}).all().map(day).pop()).toBe('2058-01-24');
+  });
+
   test('UNTIL inside them ends the rule', () => {
     expect(parse('FREQ=YEARLY;UNTIL=20570601T000000Z').all().map(day).pop()).toBe('2055-01-28');
   });
 
-  // The last test, because the calendar library keeps what it calculates.
   test('are not kept: a later search finds their dates when they can be calculated', () => {
     const rrule = 'FREQ=YEARLY;BYMONTH=1,12;BYMONTHDAY=1';
-    const known = ['2055-01-28', '2058-01-24', '2059-01-14', '2059-02-12'];
-    expect(between(rrule)).toEqual(known);
+    const known = ['2115-01-26', '2118-01-22', '2119-01-11', '2119-02-10'];
+    // The calendar library keeps what it calculates, so no other test may use these years.
+    refuse(2117);
+    expect(between(rrule, 2115)).toEqual(known);
     vi.restoreAllMocks();
-    expect(between(rrule)).toEqual(
-      [...known, '2056-01-17', '2056-02-15', '2057-01-05', '2057-02-04', '2057-12-26'].sort(),
+    expect(between(rrule, 2115)).toEqual(
+      [...known, '2116-01-15', '2116-02-14', '2117-01-03', '2117-02-02', '2117-12-23'].sort(),
     );
   });
 });
