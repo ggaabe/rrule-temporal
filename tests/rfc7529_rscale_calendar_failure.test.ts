@@ -69,6 +69,17 @@ describe('RSCALE years that the calendar library cannot calculate', () => {
     expect(between(`FREQ=${rrule}`)).toEqual(expected);
   });
 
+  // BYSETPOS would count wrong positions in what is left of such a year.
+  test.each([
+    ['BYDAY=MO;BYSETPOS=-1', ['2055-01-25', '2059-02-10']],
+    ['BYMONTH=1,12;BYMONTHDAY=1;BYSETPOS=-1', ['2059-01-14']],
+    ['BYDAY=1MO,-1MO;BYSETPOS=-1', ['2055-01-25', '2059-02-10']],
+    // The first day of 2058 is in the last week of 2057, whose number is unknown.
+    ['WKST=FR;BYWEEKNO=-1,20;BYDAY=TH;BYSETPOS=1', ['2059-02-13']],
+  ])('FREQ=YEARLY;%s leaves out an incomplete year', (rrule, expected) => {
+    expect(between(`FREQ=YEARLY;${rrule}`)).toEqual(expected);
+  });
+
   test('UNTIL inside them ends the rule', () => {
     expect(parse('FREQ=YEARLY;UNTIL=20570601T000000Z').all().map(day).pop()).toBe('2055-01-28');
   });

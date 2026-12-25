@@ -551,6 +551,20 @@ describe('RSCALE rules that never match', () => {
     expect(yearly[yearly.length - 1]!.month).toBeGreaterThan(7);
   });
 
+  test('BYSETPOS does not count in a year that is partly past the range of Temporal', () => {
+    const dtstart = Temporal.ZonedDateTime.from('+275757-01-01T09:00[UTC]');
+    const rule = new RRuleTemporal({
+      freq: 'YEARLY',
+      rscale: 'ISLAMIC',
+      byMonth: [1, 12],
+      byMonthDay: [1],
+      bySetPos: [-1],
+      dtstart,
+    });
+    // Month 1 of the last year is +275760-04-26, and its month 12 is out of range.
+    expect(rule.all(() => true).map(day)).toEqual(['+275757-04-30', '+275758-04-19', '+275759-04-08', '+275760-03-28']);
+  });
+
   test('SKIP=BACKWARD does not move a month that is past the range of Temporal', () => {
     const dtstart = Temporal.ZonedDateTime.from('+275757-01-01T09:00[UTC]');
     const dates = (byMonth: number | string) =>

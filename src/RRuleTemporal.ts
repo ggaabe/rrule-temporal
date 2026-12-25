@@ -10129,12 +10129,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   private rscaleYearDates(calId: string, year: RscaleYear, seed: Temporal.PlainDate): number[] {
-    const {byDay, byMonth, byMonthDay, byWeekNo, byYearDay} = this.opts;
+    const {byDay, byMonth, byMonthDay, bySetPos, byWeekNo, byYearDay} = this.opts;
+    // BYSETPOS would count wrong positions in a part of the year, so a failure then leaves out the whole year.
+    const partOr: typeof calculatedOr = bySetPos?.length ? (calculate) => calculate() : calculatedOr;
     if (byWeekNo) {
       const days = this.rscaleYearDays(calId, year);
       // The years around it number the days before its first week and after its last one.
-      const daysOf = (number: number) =>
-        calculatedOr(() => this.rscaleYearDays(calId, this.rscaleYear(calId, number)), NaN);
+      const daysOf = (number: number) => partOr(() => this.rscaleYearDays(calId, this.rscaleYear(calId, number)), NaN);
       // With another day part to limit the week, DTSTART's weekday does not.
       return this.yearlyWeekOffsets(
         isoDayOfWeekOfEpochDay(year.start),
@@ -10158,7 +10159,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         );
     }
     if (!byMonth && byDay && !byMonthDay) {
-      const days = calculatedOr(() => this.rscaleYearDays(calId, year), null);
+      const days = partOr(() => this.rscaleYearDays(calId, year), null);
       return this.rscaleWeekdaysOf(year.start, days ?? RSCALE_MIN_YEAR_DAYS, days ?? NaN);
     }
     // Resolve an inherited month and day independently. Constraining Temporal
@@ -10172,7 +10173,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         ? Array.from({length: 13}, (_, index) => () => this.rscaleMonthAt(calId, year, index))
         : [monthOf(seed.monthCode)];
     return months.flatMap((find) =>
-      calculatedOr(() => {
+      partOr(() => {
         const month = find();
         return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
       }, []),
