@@ -1,4 +1,5 @@
 import {Temporal, isNativeTemporal, PolyfillTemporal} from './temporal-impl';
+import {rscaleCalendars} from './rscale';
 import type {Temporal as TemporalSpec} from 'temporal-spec';
 import {getZoneOffsetResolver, type ZoneOffsetResolver} from './tz-offset';
 
@@ -17,6 +18,47 @@ export const weekdayToIsoDay: Record<Weekday, number> = {
   SA: 6,
   SU: 7,
 };
+
+/** The most days a year has in any of these calendars: a Hebrew or Chinese year with a leap month. */
+const RSCALE_MAX_YEAR_DAYS = 385;
+/** Fewer days than any year has, so that these can be used without calculating its length. */
+const RSCALE_MIN_YEAR_DAYS = 350;
+/** Holds the years of a search that runs into the default maxIterations, so that repeating it is cheap. */
+const RSCALE_YEAR_CACHE_SIZE = 10_100;
+/** More days than a year has, and than the start of a year can differ from its estimate. */
+const RSCALE_ESTIMATE_MARGIN = 400;
+
+/** A month or year of an RSCALE calendar, by its first epoch day. */
+interface RscaleSpan {
+  readonly start: number;
+  readonly days: number;
+}
+interface RscaleMonth extends RscaleSpan {
+  readonly code: string;
+}
+/** The rest of a year is calculated when a rule needs it, because the calendar library can fail for a part of it. */
+interface RscaleYear {
+  readonly year: number;
+  readonly start: number;
+  days?: number;
+  /** The codes and lengths of its first months */
+  readonly monthCodes: string[];
+  readonly monthDays: number[];
+}
+
+/**
+ * The calendar library can throw a RangeError for some years inside the range of Temporal, because the Intl data
+ * of the runtime does. A rule leaves out what it cannot calculate and goes on. From about the year 68,446 it reports
+ * a TypeError ("Internal error. Icu error.") for the Chinese calendar instead, which is thrown on purpose.
+ */
+function calculatedOr<T, U>(calculate: () => T, otherwise: U): T | U {
+  try {
+    return calculate();
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return otherwise;
+  }
+}
 
 const allowedFreqSet = new Set<string>(allowedFreq);
 const allowedWeekdaysSet = new Set<string>(allowedWeekdays);
@@ -38,6 +80,7 @@ const NS_PER_HOUR = BigInt(60) * NS_PER_MINUTE;
 const NS_PER_DAY = BigInt(24) * NS_PER_HOUR;
 const NS_PER_WEEK = BigInt(7) * NS_PER_DAY;
 const TEMPORAL_MAX_EPOCH_MILLISECONDS = 8_640_000_000_000_000;
+const MAX_EPOCH_DAY = 100_000_000;
 
 // Bounded cache of exact-time Temporal.Duration instances keyed by millisecond delta.
 // Passing a pre-constructed Temporal.Duration to ZonedDateTime.prototype.add()
@@ -577,7 +620,7 @@ interface ManualOptions<TOutput extends TemporalZonedDateTimeInput = TemporalZon
   bySecond?: number[];
   /** BYDAY: list of weekdays e.g. ["MO","WE","FR"] */
   byDay?: string[];
-  /** BYMONTH: months of the year (1-12). With RSCALE (RFC 7529) may contain values like "5L". */
+  /** BYMONTH: months of the year (1-12, and 13 with RSCALE=COPTIC). With RSCALE (RFC 7529) may contain values like "5L". */
   byMonth?: Array<number | string>;
   /** BYMONTHDAY: days of the month (1..31 or negative from end) */
   byMonthDay?: number[];
@@ -1036,6 +1079,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private dtstartIsOccurrenceCache?: boolean;
   private yearlyDaysNeverMatchCache?: boolean;
   private static readonly rscaleCalendarSupport: Record<string, boolean> = {};
+  private static readonly rscaleYearCache = new Map<string, RscaleYear>();
+  private static readonly rscaleMonthCodes = new Map<string, string>();
 
   /**
    * Normalize a ZonedDateTime to the polyfill implementation.
@@ -1078,7 +1123,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         this.outputConstructorFastPathAvailable = false;
       }
     }
-    return outputConstructor.from((date ?? new Temporal.ZonedDateTime(epochNanoseconds, timeZone, calendar)).toString());
+    return outputConstructor.from(
+      (date ?? new Temporal.ZonedDateTime(epochNanoseconds, timeZone, calendar)).toString(),
+    );
   }
 
   private toPublicDates(dates: PolyfillZonedDateTime[]): TOutput[] {
@@ -1310,6 +1357,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!allowedFreqSet.has(opts.freq)) {
       throw new Error(`Invalid FREQ value: ${opts.freq}`);
     }
+    if (opts.rscale) opts.rscale = opts.rscale.toUpperCase();
     opts.byDay = this.sanitizeByDay(opts.byDay);
     if (opts.wkst) {
       const wkst = opts.wkst.toUpperCase();
@@ -1320,12 +1368,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
     // BYMONTH can include strings (e.g., "5L") under RFC 7529; keep tokens as-is.
     if (opts.byMonth) {
-      // Split into numeric and string tokens; sanitize numeric to 1..12 to preserve existing behavior for Gregorian
+      // Split into numeric and string tokens; a numeric month must be one of the RSCALE calendar's (Coptic has 13)
       const numeric = opts.byMonth.filter((v): v is number => typeof v === 'number');
       const stringy = opts.byMonth
         .filter((v): v is string => typeof v === 'string')
         .map((value) => value.toUpperCase());
-      const sanitizedNum = this.sanitizeNumericArray(numeric, 1, 12, false, false) ?? [];
+      const lastMonth = (opts.rscale && rscaleCalendars.get(opts.rscale)?.months) || 12;
+      const sanitizedNum = this.sanitizeNumericArray(numeric, 1, lastMonth, false, false) ?? [];
       const merged = [...new Set<number | string>([...sanitizedNum, ...stringy])];
       opts.byMonth = merged.length > 0 ? merged : undefined;
     }
@@ -1458,9 +1507,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   private get generationTimeZone(): string {
-    return this.opts.rscale && ['CHINESE', 'HEBREW', 'INDIAN'].includes(this.opts.rscale)
-      ? this.tzid
-      : this.originalDtstart.timeZoneId;
+    return this.getRscaleCalendarId() ? this.tzid : this.originalDtstart.timeZoneId;
+  }
+
+  /** Whether a part selects days by their number in a month or year, or by the number of their week. */
+  private get hasNumberedDays(): boolean {
+    return Boolean(this.opts.byMonthDay || this.opts.byYearDay || this.opts.byWeekNo);
   }
 
   private timeOfDayNanoseconds(date: Temporal.ZonedDateTime): number {
@@ -2610,8 +2662,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
    */
   private dtstartIsOccurrence(): boolean {
     if (this.dtstartIsOccurrenceCache !== undefined) return this.dtstartIsOccurrenceCache;
-    let occurs = this.matchesAll(this.originalDtstart);
-    if (occurs && this.opts.bySetPos?.length) {
+    // matchesAll() reads the date parts in the Gregorian calendar.
+    const rscale = this.getRscaleCalendarId() !== null;
+    let occurs = rscale || this.matchesAll(this.originalDtstart);
+    if (occurs && (rscale || this.opts.bySetPos?.length)) {
       const rule = new RRuleTemporal<TOutput>({
         ...this.opts,
         temporal: this.outputTemporal,
@@ -2619,6 +2673,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         includeDtstart: false,
         rDate: undefined,
         exDate: undefined,
+        ...(rscale ? {until: this.originalDtstart, count: undefined} : {}),
       } as RRuleOptions<TOutput>);
       let first: bigint | undefined;
       try {
@@ -6884,16 +6939,22 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
    * once, as rawAdvance() does). Parts at or above the frequency's own unit
    * limit which periods occur; BYMINUTE/BYSECOND below it expand a period, and
    * BYSETPOS selects within each period. A period outside the limits jumps to
-   * the first period of the next window that can satisfy them.
+   * the first period of the next window that can satisfy them. The date-level
+   * parts are read in the RSCALE calendar when the rule has a non-Gregorian one.
    */
-  private _allSubDailyPeriods(iterator?: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] {
+  private _allSubDailyPeriods(
+    iterator?: InternalRRuleTemporalIterator,
+    queryLowerBound?: Temporal.ZonedDateTime,
+  ): Temporal.ZonedDateTime[] {
     const dates: Temporal.ZonedDateTime[] = [];
     const work = this.createCandidateWorkBudget();
     const start = this.originalDtstart;
     if (!this.addDtstartIfNeeded(dates, iterator)) return this.applyCountLimitAndMergeRDates(dates, iterator);
 
     const {freq, byHour, byMinute, bySecond, bySetPos} = this.opts;
-    const zone = start.timeZoneId;
+    const rscaleCalendar = this.getRscaleCalendarId();
+    // Other rules with an RSCALE calendar stay in the zone of DTSTART, like those without one.
+    const zone = rscaleCalendar && this.hasNumberedDays ? this.tzid : start.timeZoneId;
     const calendar = start.calendarId;
     const resolver = zone === this.tzid ? this.getZoneResolver() : getZoneOffsetResolver(zone);
     const unitNanoseconds = freq === 'HOURLY' ? NS_PER_HOUR : freq === 'MINUTELY' ? NS_PER_MINUTE : NS_PER_SECOND;
@@ -6911,7 +6972,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const hasDateFilters = Boolean(
       this.opts.byMonth || this.opts.byWeekNo || this.opts.byYearDay || this.opts.byMonthDay || this.opts.byDay,
     );
-    const useIntegerGregorianDate = (calendar === 'iso8601' || calendar === 'gregory') && !this.hasOrdinalByDay;
+    const useIntegerGregorianDate =
+      !rscaleCalendar && (calendar === 'iso8601' || calendar === 'gregory') && !this.hasOrdinalByDay;
     const countLimit = this.opts.count;
     const maxIterations = this.maxIterations;
     const maxCandidates = this.maxCandidateEvaluations;
@@ -7049,6 +7111,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     let cachedDate: Temporal.PlainDate | undefined;
     let cachedDateMatches = !hasDateFilters;
     let index = 0n;
+    if (queryLowerBound && countLimit === undefined) {
+      // A period's expansions stay within its own hour or minute.
+      const elapsed = queryLowerBound.epochNanoseconds - unitNanoseconds - startNanoseconds;
+      if (elapsed > 0n) index = elapsed / stepNanoseconds;
+    }
     let iterationCount = 0;
     while (true) {
       if (++iterationCount > maxIterations) {
@@ -7085,7 +7152,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         } else {
           const {year, month} = gregorianYearMonthOfEpochDay(epochDay);
           cachedDate = new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1, calendar);
-          cachedDateMatches = this.matchesSubDailyDate(cachedDate);
+          if (rscaleCalendar) {
+            cachedDate = this.toRscaleDate(cachedDate, rscaleCalendar);
+            cachedDateMatches = this.rscaleDateMatches(rscaleCalendar, cachedDate);
+          } else {
+            cachedDateMatches = this.matchesSubDailyDate(cachedDate);
+          }
         }
       }
 
@@ -7094,7 +7166,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (!cachedDateMatches) {
         windowStart = useIntegerGregorianDate
           ? dateStartFromEpochDay(this.nextSubDailyGregorianEpochDay(epochDay))
-          : dateStart(this.nextSubDailyDateCandidate(cachedDate!));
+          : dateStart(
+              rscaleCalendar
+                ? this.rscaleDate(this.rscaleEpochDay(this.nextRscaleDateCandidate(rscaleCalendar, cachedDate!)))
+                : this.nextSubDailyDateCandidate(cachedDate!),
+            );
       } else if (nextHourTable !== undefined && nextHourTable[hour] !== hour) {
         const nextHour = nextHourTable[hour]!;
         const elapsed = BigInt((minute * 60 + second) * 1_000) * NS_PER_MILLISECOND + subsecondNanoseconds;
@@ -7448,7 +7524,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     }
 
     if (iterator && (this.opts.rDate || this.opts.exDate)) {
-      return this.iterateRecurrenceSet(iterator);
+      return this.iterateRecurrenceSet(iterator, queryLowerBound);
     }
 
     // COUNT bounds RRULE generation only. Explicit RDATE values are still
@@ -7463,16 +7539,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return this.applyCountLimitAndMergeRDates(dates, iterator);
     }
 
-    // RSCALE non-Gregorian engines (Chinese, Hebrew, Indian) for YEARLY/MONTHLY/WEEKLY
-    if (this.opts.rscale && ['CHINESE', 'HEBREW', 'INDIAN'].includes(this.opts.rscale)) {
-      if (
-        ['YEARLY', 'MONTHLY', 'WEEKLY'].includes(this.opts.freq) ||
-        !!this.opts.byYearDay ||
-        !!this.opts.byWeekNo ||
-        (this.opts.byMonthDay && this.opts.byMonthDay.length > 0)
-      ) {
-        return this._allRscaleNonGregorian(iterator, queryLowerBound);
-      }
+    const rscaleCalendar = this.getRscaleCalendarId();
+    if (rscaleCalendar) {
+      this.assertRscaleCalendarSupported(rscaleCalendar);
+      return ['HOURLY', 'MINUTELY', 'SECONDLY'].includes(this.opts.freq)
+        ? this._allSubDailyPeriods(iterator, queryLowerBound)
+        : this._allRscalePeriods(rscaleCalendar, iterator, queryLowerBound);
     }
     if (
       (this.opts.byWeekNo && this.opts.byYearDay && !this.hasPossibleYearDayWeekNoCombination()) ||
@@ -7696,7 +7768,10 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
    * A rule-only instance keeps COUNT/UNTIL scoped to RRULE generation while
    * sorted RDATE values are merged and EXDATE values are filtered at emission.
    */
-  private iterateRecurrenceSet(iterator: InternalRRuleTemporalIterator): Temporal.ZonedDateTime[] {
+  private iterateRecurrenceSet(
+    iterator: InternalRRuleTemporalIterator,
+    queryLowerBound?: Temporal.ZonedDateTime,
+  ): Temporal.ZonedDateTime[] {
     const finalDates: Temporal.ZonedDateTime[] = [];
     const rDates = this.getSortedRDates();
     let rDateIndex = 0;
@@ -7742,7 +7817,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         exDate: undefined,
         cache: false,
       });
-      ruleOnly.allInternal(ruleIterator);
+      ruleOnly.allInternal(ruleIterator, queryLowerBound);
     }
 
     while (!stopped && rDateIndex < rDates.length) {
@@ -8912,7 +8987,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       !this.includeDtstart && !this.opts.rDate && !this.opts.exDate
         ? firstMillisecondFrom(afterEpochNanoseconds, !inc)
         : undefined;
-    const scanFrom = (rule: RRuleTemporal<TOutput>) => {
+    const scanFrom = (rule: RRuleTemporal<TOutput>, queryLowerBound?: Temporal.ZonedDateTime) => {
       rule.allInternal(
         (occ) => {
           const ok = inc ? occ.epochNanoseconds >= afterEpochNanoseconds : occ.epochNanoseconds > afterEpochNanoseconds;
@@ -8926,7 +9001,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
           }
           return true;
         },
-        undefined,
+        queryLowerBound,
         skipBelowMs,
       );
     };
@@ -8936,6 +9011,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     // point just before `after` instead of walking the whole rule history.
     if (this.opts.count !== undefined) {
       scanFrom(this);
+    } else if (this.getRscaleCalendarId()) {
+      scanFrom(this, new Temporal.ZonedDateTime(afterEpochNanoseconds, this.tzid));
     } else {
       scanFrom(this.ruleFromAlignedDtstart(new Temporal.ZonedDateTime(afterEpochNanoseconds, this.tzid)));
     }
@@ -9061,6 +9138,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       return prev;
     };
 
+    if (base.getRscaleCalendarId())
+      return base.previousFromRscaleRule(beforeEpochNanoseconds, inc, rDateEpochNanoseconds);
+
     // COUNT rules must enumerate from the true DTSTART (see next()).
     if (base.opts.count !== undefined) {
       return scanFrom(base);
@@ -9095,6 +9175,89 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       }
     }
     return scanFrom(base);
+  }
+
+  /**
+   * previousFromRule() for a non-Gregorian RSCALE. Its DTSTART cannot be moved without moving the
+   * calendar periods, so the search is bounded by the query at both ends. It widens backward until
+   * it finds an occurrence, then bisects to the last one instead of walking a dense month or year.
+   */
+  private previousFromRscaleRule(
+    beforeEpochNanoseconds: bigint,
+    inc: boolean,
+    rDateEpochNanoseconds?: bigint,
+  ): Temporal.ZonedDateTime | null {
+    const {until, count, interval = 1} = this.opts;
+    const unitNanoseconds = {
+      YEARLY: 365n * NS_PER_DAY,
+      MONTHLY: 30n * NS_PER_DAY,
+      WEEKLY: 7n * NS_PER_DAY,
+      DAILY: NS_PER_DAY,
+      HOURLY: NS_PER_HOUR,
+      MINUTELY: NS_PER_MINUTE,
+      SECONDLY: NS_PER_SECOND,
+    }[this.opts.freq];
+    const startEpochNanoseconds = this.originalDtstart.epochNanoseconds;
+    const lastEpochNanoseconds = inc ? beforeEpochNanoseconds : beforeEpochNanoseconds - 1n;
+    if (lastEpochNanoseconds < startEpochNanoseconds) return null;
+    const last =
+      until && until.epochNanoseconds < lastEpochNanoseconds
+        ? until
+        : new Temporal.ZonedDateTime(lastEpochNanoseconds, this.tzid);
+    const rule = new RRuleTemporal<TOutput>({
+      ...this.opts,
+      temporal: this.outputTemporal,
+      until: last,
+      // As in between(), UNTIL is only a traversal cap here.
+      strict: count !== undefined ? false : this.opts.strict,
+    } as RRuleOptions<TOutput>);
+    const lastFrom = (lowerBound?: Temporal.ZonedDateTime): Temporal.ZonedDateTime | null => {
+      const dates = rule.allInternal(undefined, lowerBound);
+      return dates[dates.length - 1] ?? null;
+    };
+    if (count !== undefined) return lastFrom();
+
+    const firstFrom = (lowerBound: Temporal.ZonedDateTime): Temporal.ZonedDateTime | null => {
+      let first: Temporal.ZonedDateTime | null = null;
+      rule.allInternal((date) => {
+        // includeDtstart puts DTSTART in every scan, even one that begins after it.
+        if (date.epochNanoseconds < lowerBound.epochNanoseconds) return true;
+        first = date;
+        return false;
+      }, lowerBound);
+      return first;
+    };
+    // An occurrence before an eligible RDATE cannot be the answer.
+    const floor =
+      rDateEpochNanoseconds !== undefined && rDateEpochNanoseconds > startEpochNanoseconds
+        ? rDateEpochNanoseconds
+        : startEpochNanoseconds;
+    let found: Temporal.ZonedDateTime | null = null;
+    for (let backoff = 0; !found; backoff++) {
+      let target: Temporal.ZonedDateTime | undefined;
+      try {
+        target = last.subtract(this.freqDuration(interval * 4 ** backoff));
+      } catch {
+        // Before the range of Temporal, so before DTSTART
+      }
+      if (!target || target.epochNanoseconds <= floor) {
+        found = firstFrom(new Temporal.ZonedDateTime(floor, this.tzid));
+        break;
+      }
+      found = firstFrom(target);
+    }
+    if (!found) return null;
+
+    // No occurrence is after `high`, and `found` is one.
+    let high = last.epochNanoseconds;
+    const narrow = unitNanoseconds * BigInt(interval);
+    while (high - found.epochNanoseconds > narrow) {
+      const middle = (high + found.epochNanoseconds) / 2n;
+      const later = firstFrom(new Temporal.ZonedDateTime(middle, this.tzid));
+      if (later) found = later;
+      else high = middle - 1n;
+    }
+    return lastFrom(found);
   }
 
   /** A duration of `count` steps in this rule's frequency unit. */
@@ -9634,20 +9797,13 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.sortedUniqueDateCandidates(occs);
   }
 
-  // ===== RSCALE (non-Gregorian) support: Chinese and Hebrew =====
+  // ===== RSCALE (non-Gregorian) support =====
+  /** The Temporal calendar of a non-Gregorian RSCALE, or null when the rule is generated in the Gregorian calendar. */
   private getRscaleCalendarId(): string | null {
-    const map: Record<string, string> = {
-      GREGORIAN: 'gregory',
-      CHINESE: 'chinese',
-      HEBREW: 'hebrew',
-      INDIAN: 'indian',
-    };
-    const r = this.opts.rscale?.toUpperCase() || '';
-    return map[r] || null;
+    return (this.opts.rscale && rscaleCalendars.get(this.opts.rscale)?.id) || null;
   }
 
   private assertRscaleCalendarSupported(calId: string) {
-    if (calId === 'gregory' || calId === 'iso8601') return;
     const cached = RRuleTemporal.rscaleCalendarSupport[calId];
     if (cached === true) return;
     if (cached === false) {
@@ -9684,134 +9840,222 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return false;
   }
 
-  private monthsOfYear(calId: string, year: number): Temporal.PlainDate[] {
-    const out: Temporal.PlainDate[] = [];
-    for (let m = 1; m <= 20; m++) {
-      try {
-        const d = PolyfillTemporal.PlainDate.from({calendar: calId, year, month: m, day: 1}, {overflow: 'reject'});
-        out.push(d);
-      } catch {
-        break;
-      }
+  /** A calendar year by its first epoch day. Dates inside it are then integer arithmetic. */
+  private rscaleYear(calId: string, year: number): RscaleYear {
+    const cache = RRuleTemporal.rscaleYearCache;
+    const key = `${calId}:${year}`;
+    let entry = cache.get(key);
+    if (!entry) {
+      entry = {year, start: this.rscaleEpochDay(this.startOfYear(calId, year)), monthCodes: [], monthDays: []};
+      if (cache.size >= RSCALE_YEAR_CACHE_SIZE) cache.delete(cache.keys().next().value!); // The oldest
+      cache.set(key, entry);
     }
-    return out;
+    return entry;
   }
 
-  private rscaleMonth(
-    calId: string,
-    year: number,
-    monthCode: string,
-    months: Temporal.PlainDate[],
-  ): Temporal.PlainDate | null {
-    const exact = months.find((month) => month.monthCode === monthCode);
-    if (exact) return exact;
-    if (this.opts.skip === 'BACKWARD') {
-      return (
-        months
-          .slice()
-          .reverse()
-          .find((month) => month.monthCode < monthCode) ?? this.startOfYear(calId, year).subtract({months: 1})
-      );
+  private rscaleYearDays(calId: string, year: RscaleYear): number {
+    return (year.days ??= this.startOfYear(calId, year.year).daysInYear);
+  }
+
+  /** The months of a year, each calculated when it is reached. */
+  private *rscaleMonths(calId: string, year: RscaleYear): Generator<RscaleMonth, void> {
+    const {monthCodes, monthDays} = year;
+    let start = year.start;
+    for (let index = 0; ; index++) {
+      if (index === monthDays.length) {
+        if (index >= 12 && start >= year.start + this.rscaleYearDays(calId, year)) return;
+        const first = PolyfillTemporal.PlainDate.from({calendar: calId, year: year.year, month: index + 1, day: 1});
+        const {monthCode, daysInMonth} = first;
+        // Years share the codes, because a search can load 10,000 years.
+        const shared = RRuleTemporal.rscaleMonthCodes;
+        if (!shared.has(monthCode)) shared.set(monthCode, monthCode);
+        monthCodes.push(shared.get(monthCode)!);
+        monthDays.push(daysInMonth);
+      }
+      const days = monthDays[index]!;
+      yield {code: monthCodes[index]!, start, days};
+      start += days;
     }
-    if (this.opts.skip === 'FORWARD') {
-      return months.find((month) => month.monthCode > monthCode) ?? this.startOfYear(calId, year + 1);
-    }
+  }
+
+  private rscaleMonthAt(calId: string, year: RscaleYear, index: number): RscaleMonth | null {
+    for (const month of this.rscaleMonths(calId, year)) if (index-- === 0) return month;
     return null;
+  }
+
+  private rscaleMonth(calId: string, year: RscaleYear, monthCode: string): RscaleMonth | null {
+    const {skip} = this.opts;
+    let earlier: RscaleMonth | null = null;
+    for (const month of this.rscaleMonths(calId, year)) {
+      if (month.code === monthCode) return month;
+      if (month.code > monthCode) return skip === 'FORWARD' ? month : skip === 'BACKWARD' ? earlier : null;
+      earlier = month;
+    }
+    if (skip === 'FORWARD') return this.rscaleMonthAt(calId, this.rscaleYear(calId, year.year + 1), 0);
+    return skip === 'BACKWARD' ? earlier : null;
+  }
+
+  /** The first day of the month that is `months` after the month of `seed`, across years that cannot be calculated. */
+  private rscaleMonthStartAfter(
+    calId: string,
+    seed: Temporal.PlainDate,
+    months: number,
+  ): Temporal.PlainDate | undefined {
+    const {meanYear, meanMonths} = rscaleCalendars.get(this.opts.rscale!)!;
+    const seedStart = this.rscaleYear(calId, seed.year).start;
+    const target = seed.month - 1 + months; // Counted from the start of the seed's year
+    const estimate = seed.year + Math.floor(target / meanMonths);
+    for (let number = estimate - 1; number <= estimate + 1; number++) {
+      const month = calculatedOr(() => {
+        const year = this.rscaleYear(calId, number);
+        return this.rscaleMonthAt(calId, year, target - Math.round(((year.start - seedStart) / meanYear) * meanMonths));
+      }, null);
+      if (month) return this.toRscaleDate(this.rscaleDate(month.start), calId);
+    }
+    return undefined;
+  }
+
+  /** The month of a day in `year`, or of the day before or after it. */
+  private rscaleMonthOf(calId: string, year: RscaleYear, day: number): RscaleMonth {
+    if (day < year.start) return this.rscaleMonthOf(calId, this.rscaleYear(calId, year.year - 1), day);
+    for (const month of this.rscaleMonths(calId, year)) if (day < month.start + month.days) return month;
+    return this.rscaleMonthOf(calId, this.rscaleYear(calId, year.year + 1), day);
+  }
+
+  private rscaleYearOf(calId: string, year: RscaleYear, day: number): RscaleYear {
+    if (day < year.start) return this.rscaleYear(calId, year.year - 1);
+    if (day < year.start + RSCALE_MIN_YEAR_DAYS || day < year.start + this.rscaleYearDays(calId, year)) return year;
+    return this.rscaleYear(calId, year.year + 1);
   }
 
   private startOfYear(calId: string, year: number): Temporal.PlainDate {
     return PolyfillTemporal.PlainDate.from({calendar: calId, year, month: 1, day: 1});
   }
 
-  private endOfYear(calId: string, year: number): Temporal.PlainDate {
-    return this.startOfYear(calId, year + 1).subtract({days: 1});
+  /**
+   * Convert an ambient date into polyfill space for RSCALE math. Only dates cross over: the two
+   * implementations can disagree on the offset of a zone in distant years.
+   */
+  private toRscaleDate(pd: Temporal.PlainDate, calId: string): Temporal.PlainDate {
+    return PolyfillTemporal.PlainDate.from(pd.withCalendar('iso8601').toString()).withCalendar(calId);
   }
 
-  private rscaleFirstWeekStart(calId: string, year: number, wkst: number): Temporal.PlainDate {
-    // Analogous to ISO: the week containing month=1 day=4 is week 1
-    const jan4 = PolyfillTemporal.PlainDate.from({calendar: calId, year, month: 1, day: 4});
-    const delta = (jan4.dayOfWeek - wkst + 7) % 7;
-    return jan4.subtract({days: delta});
+  private rscaleEpochDay(pd: Temporal.PlainDate): number {
+    const iso = pd.withCalendar('iso8601');
+    return gregorianEpochDay(iso.year, iso.month, iso.day);
   }
 
-  private rscaleLastWeekCount(calId: string, year: number, wkst: number): number {
-    const firstWeekStart = this.rscaleFirstWeekStart(calId, year, wkst);
-    const lastDay = this.endOfYear(calId, year);
-    const diffDays = lastDay.since(firstWeekStart).days;
-    return Math.floor(diffDays / 7) + 1;
+  /** Calendar arithmetic stays in the pinned polyfill; the dates it finds are built in the ambient Temporal. */
+  private rscaleDate(epochDay: number, calendar?: string): Temporal.PlainDate {
+    const {year, month} = gregorianYearMonthOfEpochDay(epochDay);
+    return new Temporal.PlainDate(year, month, epochDay - gregorianEpochDay(year, month, 1) + 1, calendar);
   }
 
-  /** Convert an ambient ZonedDateTime into polyfill space for RSCALE math. */
-  private toRscaleZdt(zdt: Temporal.ZonedDateTime): Temporal.ZonedDateTime {
-    return PolyfillTemporal.ZonedDateTime.from(zdt.toString());
-  }
-
-  private rscaleDate(pd: Temporal.PlainDate): Temporal.PlainDate {
-    // Calendar arithmetic stays in the pinned polyfill; materialization uses
-    // the ambient Temporal implementation only after expansion and SKIP.
-    return Temporal.PlainDate.from(pd.withCalendar('iso8601').toString());
-  }
-
-  private rscaleDateAfterUntil(pd: Temporal.PlainDate): boolean {
-    if (!this.opts.until) return false;
-    const untilDate = this.opts.until.withTimeZone(this.generationTimeZone).toPlainDate().withCalendar('iso8601');
-    return Temporal.PlainDate.compare(this.rscaleDate(pd), untilDate) > 0;
-  }
-
-  private rscaleMatchesByYearDay(calId: string, pd: Temporal.PlainDate): boolean {
+  private rscaleMatchesByYearDay(pd: Temporal.PlainDate): boolean {
     const list = this.opts.byYearDay;
     if (!list || list.length === 0) return true;
-    const last = this.endOfYear(calId, pd.year).dayOfYear;
-    return list.some((d) => (d > 0 ? pd.dayOfYear === d : pd.dayOfYear === last + d + 1));
+    return matchesNumericList(pd.dayOfYear, list, list.some((n) => n < 0) ? pd.daysInYear : 0);
+  }
+
+  private get rscaleWeekStartDay(): number {
+    return weekdayToIsoDay[(this.opts.wkst || 'MO') as Weekday];
   }
 
   private rscaleMatchesByWeekNo(calId: string, pd: Temporal.PlainDate): boolean {
     const list = this.opts.byWeekNo;
     if (!list || list.length === 0) return true;
-    const dayMap = weekdayToIsoDay;
-    const wkst = dayMap[(this.opts.wkst || 'MO') as keyof typeof dayMap]!;
-    // Compute which week index this date lies in for its week-year
-    const weekStart = pd.subtract({days: (pd.dayOfWeek - wkst + 7) % 7});
-    const thursday = weekStart.add({days: (4 - wkst + 7) % 7});
-    const weekYear = thursday.year;
-    const firstStart = this.rscaleFirstWeekStart(calId, weekYear, wkst);
-    const lastWeek = this.rscaleLastWeekCount(calId, weekYear, wkst);
-    const idx = Math.floor(pd.since(firstStart).days / 7) + 1;
-    return list.some((wn) => (wn > 0 ? idx === wn : idx === lastWeek + wn + 1));
+    const wkst = this.rscaleWeekStartDay;
+    // A week belongs to the year that has at least four of its days, so the one with its fourth day
+    const weekStart = this.rscaleEpochDay(pd) - ((pd.dayOfWeek - wkst + 7) % 7);
+    const year = this.rscaleYearOf(calId, this.rscaleYear(calId, pd.year), weekStart + 3);
+    const firstWeekOf = (yearStart: number) => yearStart + firstWeekOffset(isoDayOfWeekOfEpochDay(yearStart), wkst);
+    const index = (weekStart - firstWeekOf(year.start)) / 7;
+    if (list.includes(index + 1)) return true;
+    if (!list.some((week) => week < 0)) return false;
+    return list.includes((weekStart - firstWeekOf(year.start + this.rscaleYearDays(calId, year))) / 7);
   }
 
-  private rscaleMatchesByMonth(calId: string, pd: Temporal.PlainDate): boolean {
+  private rscaleMatchesByMonth(pd: Temporal.PlainDate): boolean {
     const tokens = this.opts.byMonth as Array<number | string> | undefined;
     if (!tokens || tokens.length === 0) return true;
     return tokens.some((tok) => this.monthMatchesToken(pd.monthCode, tok));
   }
 
+  /** BYMONTH and BYMONTHDAY as limits of a day of `year`. */
+  private rscaleMatchesMonthParts(calId: string, year: RscaleYear, day: number): boolean {
+    const {byMonth, byMonthDay} = this.opts;
+    if (!byMonth && !byMonthDay) return true;
+    const month = this.rscaleMonthOf(calId, year, day);
+    return (
+      (!byMonth || (byMonth as Array<number | string>).some((token) => this.monthMatchesToken(month.code, token))) &&
+      (!byMonthDay || matchesNumericList(day - month.start + 1, byMonthDay, month.days))
+    );
+  }
+
+  /** matchesPeriodByDay() for an epoch day in `year`, or next to it after SKIP. */
+  private rscaleMatchesPeriodByDay(calId: string, year: RscaleYear, day: number): boolean {
+    if (!this.parsedByDayTokens) return true;
+    const isoDay = isoDayOfWeekOfEpochDay(day);
+    const tokens = this.parsedByDayTokens.filter((token) => token.isoDay === isoDay);
+    if (!tokens.length) return false;
+    if (tokens.some((token) => token.ord === 0)) return true;
+    const inMonth = this.opts.freq === 'MONTHLY' || this.opts.byMonth;
+    const span = inMonth ? this.rscaleMonthOf(calId, year, day) : this.rscaleYearOf(calId, year, day);
+    const nth = Math.floor((day - span.start) / 7) + 1;
+    if (tokens.some((token) => token.ord === nth)) return true;
+    if (!tokens.some((token) => token.ord < 0)) return false;
+    const days = 'code' in span ? span.days : this.rscaleYearDays(calId, span);
+    const nthLast = -Math.floor((span.start + days - 1 - day) / 7) - 1;
+    return tokens.some((token) => token.ord === nthLast);
+  }
+
   private rscaleMatchesByMonthDay(pd: Temporal.PlainDate): boolean {
     const list = this.opts.byMonthDay;
     if (!list || list.length === 0) return true;
-    const last = pd.with({day: 1}).add({months: 1}).subtract({days: 1}).day; // end of month
-    const value = pd.day;
-    return list.some((d) => (d > 0 ? value === d : value === last + d + 1));
+    return matchesNumericList(pd.day, list, list.some((n) => n < 0) ? pd.daysInMonth : 0);
   }
 
-  private rscaleMatchesByDayBasic(pd: Temporal.PlainDate): boolean {
-    const byDay = this.opts.byDay;
-    if (!byDay || byDay.length === 0) return true;
-    // Only handle simple weekday tokens (MO..SU). Ordinals are not applied at subdaily level here.
-    const dayMap = weekdayToIsoDay;
-    const tokens = byDay.map((tok) => extractWeekdayToken(tok)).filter((x): x is Weekday => x !== null);
-    if (tokens.length === 0) return true;
-    return tokens.some((wd) => dayMap[wd as keyof typeof dayMap] === pd.dayOfWeek);
-  }
-
+  /** The date-level parts as limits. Ordinals of BYDAY are for MONTHLY and YEARLY only and are not read here. */
   private rscaleDateMatches(calId: string, pd: Temporal.PlainDate): boolean {
-    return (
-      this.rscaleMatchesByMonth(calId, pd) &&
-      this.rscaleMatchesByYearDay(calId, pd) &&
-      this.rscaleMatchesByWeekNo(calId, pd) &&
-      this.rscaleMatchesByMonthDay(pd) &&
-      this.rscaleMatchesByDayBasic(pd)
+    return calculatedOr(
+      () =>
+        this.rscaleMatchesByMonth(pd) &&
+        this.rscaleMatchesByYearDay(pd) &&
+        this.rscaleMatchesByWeekNo(calId, pd) &&
+        this.rscaleMatchesByMonthDay(pd) &&
+        (!this.allByDayIsoDays || this.allByDayIsoDays.includes(pd.dayOfWeek)),
+      false,
     );
+  }
+
+  /** A date after one that rscaleDateMatches() refused; no date between them matches. */
+  private nextRscaleDateCandidate(calId: string, pd: Temporal.PlainDate): Temporal.PlainDate {
+    return calculatedOr(() => this.jumpToRscaleDateCandidate(calId, pd), null) ?? pd.add({days: 1});
+  }
+
+  private jumpToRscaleDateCandidate(calId: string, pd: Temporal.PlainDate): Temporal.PlainDate {
+    const daysUntil = (position: number, length: number, list: number[]): number => {
+      const later = list.map((n) => (n > 0 ? n : length + n + 1)).filter((n) => n > position && n <= length);
+      return (later.length ? Math.min(...later) : length + 1) - position;
+    };
+    if (!this.rscaleMatchesByMonth(pd)) {
+      let month = pd.with({day: 1}).add({months: 1});
+      // A leap month can be decades away, or absent from the calendar: let the caller count each year.
+      for (let skipped = 0; skipped < 12 && !this.rscaleMatchesByMonth(month); skipped++) {
+        month = month.add({months: 1});
+      }
+      return month;
+    }
+    if (!this.rscaleMatchesByYearDay(pd)) {
+      return pd.add({days: daysUntil(pd.dayOfYear, pd.daysInYear, this.opts.byYearDay!)});
+    }
+    if (!this.rscaleMatchesByWeekNo(calId, pd)) {
+      return pd.add({days: 7 - ((pd.dayOfWeek - this.rscaleWeekStartDay + 7) % 7)});
+    }
+    if (!this.rscaleMatchesByMonthDay(pd)) {
+      return pd.add({days: daysUntil(pd.day, pd.daysInMonth, this.opts.byMonthDay!)});
+    }
+    return pd.add({days: 1});
   }
 
   private applySkipForDay(monthStart: Temporal.PlainDate, day: number): Temporal.PlainDate | null {
@@ -9830,312 +10074,316 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return null; // OMIT
   }
 
-  private generateMonthlyOccurrencesRscale(calId: string, monthStart: Temporal.PlainDate): Temporal.PlainDate[] {
-    const occs: Temporal.PlainDate[] = [];
-    const byMonthDay = this.opts.byMonthDay;
-    const byDay = this.opts.byDay;
-
-    // If no BYDAY/BYMONTHDAY, default to DTSTART's day in this calendar
-    if (!byDay && !byMonthDay) {
-      const targetDay = this.toRscaleZdt(this.originalDtstart).withCalendar(calId).day;
-      const pd = this.applySkipForDay(monthStart, targetDay);
-      if (pd) occs.push(this.rscaleDate(pd));
-      return occs;
-    }
-
-    const addZ = (pd: Temporal.PlainDate) => {
-      occs.push(this.rscaleDate(pd));
-    };
-
-    // BYMONTHDAY handling first
-    if (byMonthDay && byMonthDay.length > 0) {
-      for (const day of byMonthDay) {
-        const pd = this.applySkipForDay(monthStart, day);
-        if (pd) addZ(pd);
-      }
-    }
-
-    // BYDAY within month (supports ordinals like 1MO, -1SU)
-    if (byDay && byDay.length > 0) {
-      const dayMap = weekdayToIsoDay;
-      // Bucket days by weekday
-      const buckets: Record<number, Temporal.PlainDate[]> = {};
-      let cur = monthStart;
-      while (cur.month === monthStart.month && cur.year === monthStart.year) {
-        const wd = cur.dayOfWeek;
-        (buckets[wd] ||= []).push(cur);
-        cur = cur.add({days: 1});
-      }
-      for (const tok of byDay) {
-        const parsed = parseByDayToken(tok);
-        if (!parsed) continue;
-        const ord = parsed.ord;
-        const wd = dayMap[parsed.weekday]!;
-        const list = buckets[wd] || [];
-        if (list.length === 0) continue;
-        if (ord === 0) {
-          for (const pd of list) addZ(pd);
-        } else {
-          const idx = ord > 0 ? ord - 1 : list.length + ord;
-          const pd = list[idx];
-          if (pd) addZ(pd);
-        }
-      }
-    }
-
-    // Apply BYSETPOS if present
-    return this.sortedUniqueDateCandidates(occs);
+  /** The epoch day of a day of the month, moved by SKIP when the month does not have it. */
+  private rscaleMonthDay(month: RscaleMonth, day: number): number | null {
+    const target = day > 0 ? day : month.days + day + 1;
+    if (target >= 1 && target <= month.days) return month.start + target - 1;
+    // A negative day can fall before the first, a positive day after the last.
+    if (this.opts.skip === 'BACKWARD') return target < 1 ? month.start - 1 : month.start + month.days - 1;
+    if (this.opts.skip === 'FORWARD') return target < 1 ? month.start : month.start + month.days;
+    return null; // OMIT
   }
 
-  private _allRscaleNonGregorian(
+  /** rscaleMonthDay() for a day of the year. BYMONTH and BYMONTHDAY match no day that the year does not have. */
+  private rscaleYearDay(calId: string, year: RscaleYear, day: number): number | null {
+    const {byMonth, byMonthDay, rscale, skip} = this.opts;
+    if (day > 0 && day <= RSCALE_MIN_YEAR_DAYS) return year.start + day - 1;
+    const days = this.rscaleYearDays(calId, year);
+    const target = day > 0 ? day : days + day + 1;
+    if (target >= 1 && target <= days) return year.start + target - 1;
+    if (byMonth || byMonthDay || !rscaleCalendars.get(rscale!)!.skipYearDay) return null;
+    if (skip === 'BACKWARD') return target < 1 ? year.start - 1 : year.start + days - 1;
+    if (skip === 'FORWARD') return target < 1 ? year.start : year.start + days;
+    return null; // OMIT
+  }
+
+  /**
+   * BYDAY as an expansion of a month or year, with ordinals counted within it. Negative ones count from the end:
+   * NaN for `lengthFromEnd` leaves them out.
+   */
+  private rscaleWeekdaysOf(start: number, length: number, lengthFromEnd = length): number[] {
+    const out: number[] = [];
+    const firstWeekday = isoDayOfWeekOfEpochDay(start);
+    for (const {ord, isoDay} of this.parsedByDayTokens ?? []) {
+      const offset = (isoDay - firstWeekday + 7) % 7;
+      const count = Math.ceil(((ord < 0 ? lengthFromEnd : length) - offset) / 7);
+      const from = ord === 0 ? 0 : ord > 0 ? ord - 1 : count + ord;
+      const to = ord === 0 ? count - 1 : from;
+      for (let index = Math.max(from, 0); index <= to && index < count; index++) {
+        out.push(start + offset + 7 * index);
+      }
+    }
+    return out;
+  }
+
+  /** The epoch days of `days` in one month. BYDAY tests each after SKIP has moved it (RFC 7529 section 4.1). */
+  private rscaleMonthDays(calId: string, year: RscaleYear, month: RscaleMonth, days: number[]): number[] {
+    return days
+      .map((day) => this.rscaleMonthDay(month, day))
+      .filter((day): day is number => day !== null && this.rscaleMatchesPeriodByDay(calId, year, day));
+  }
+
+  private rscaleMonthDates(calId: string, year: RscaleYear, month: RscaleMonth, seedDay: number): number[] {
+    const {byDay, byMonthDay} = this.opts;
+    if (byDay && !byMonthDay) return this.rscaleWeekdaysOf(month.start, month.days);
+    return this.rscaleMonthDays(calId, year, month, byMonthDay ?? [seedDay]);
+  }
+
+  private rscaleYearDates(calId: string, year: RscaleYear, seed: Temporal.PlainDate): number[] {
+    const {byDay, byMonth, byMonthDay, bySetPos, byWeekNo, byYearDay} = this.opts;
+    // BYSETPOS would count wrong positions in a part of the year, so a failure then leaves out the whole year.
+    const partOr: typeof calculatedOr = bySetPos?.length ? (calculate) => calculate() : calculatedOr;
+    if (byWeekNo) {
+      const days = this.rscaleYearDays(calId, year);
+      // The years around it number the days before its first week and after its last one.
+      const daysOf = (number: number) => partOr(() => this.rscaleYearDays(calId, this.rscaleYear(calId, number)), NaN);
+      // With another day part to limit the week, DTSTART's weekday does not.
+      return this.yearlyWeekOffsets(
+        isoDayOfWeekOfEpochDay(year.start),
+        days,
+        daysOf(year.year - 1),
+        daysOf(year.year + 1),
+        Boolean(byMonthDay || byYearDay),
+      )
+        .filter((offset) => !byYearDay || matchesNumericList(offset + 1, byYearDay, days))
+        .map((offset) => year.start + offset)
+        .filter((day) => this.rscaleMatchesMonthParts(calId, year, day));
+    }
+    if (byYearDay) {
+      return byYearDay
+        .map((day) => this.rscaleYearDay(calId, year, day))
+        .filter(
+          (day): day is number =>
+            day !== null &&
+            this.rscaleMatchesMonthParts(calId, year, day) &&
+            this.rscaleMatchesPeriodByDay(calId, year, day),
+        );
+    }
+    if (!byMonth && byDay && !byMonthDay) {
+      const days = partOr(() => this.rscaleYearDays(calId, year), null);
+      return this.rscaleWeekdaysOf(year.start, days ?? RSCALE_MIN_YEAR_DAYS, days ?? NaN);
+    }
+    // Resolve an inherited month and day independently. Constraining Temporal
+    // construction would bypass SKIP=OMIT and move anniversaries.
+    const monthOf = (monthCode: string) => () => this.rscaleMonth(calId, year, monthCode);
+    const months = byMonth
+      ? (byMonth as Array<number | string>).map((token) =>
+          monthOf(typeof token === 'number' ? `M${this.pad2(token)}` : `M${this.pad2(parseInt(token, 10))}L`),
+        )
+      : byMonthDay
+        ? Array.from({length: 13}, (_, index) => () => this.rscaleMonthAt(calId, year, index))
+        : [monthOf(seed.monthCode)];
+    return months.flatMap((find) =>
+      partOr(() => {
+        const month = find();
+        return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
+      }, []),
+    );
+  }
+
+  /** How many times each date has: BYHOUR x BYMINUTE x BYSECOND. */
+  private get timesPerDate(): number {
+    const {byHour, byMinute, bySecond} = this.opts;
+    return (byHour?.length || 1) * (byMinute?.length || 1) * (bySecond?.length || 1);
+  }
+
+  /** What visitPeriodCandidates() charges for `size` candidates when BYSETPOS reaches none of them, or null. */
+  private missedSetPositionCost(size: number): number | null {
+    const positions = this.opts.bySetPos;
+    if (!positions?.length || positions.some((position) => Math.abs(position) <= size)) return null;
+    return (
+      (positions.some((position) => position > 0) ? size : 0) + (positions.some((position) => position < 0) ? size : 0)
+    );
+  }
+
+  /**
+   * Whether no period of a rule can have an occurrence, whatever its year, and maxIterations is the limit that
+   * the search would run into. Such a rule needs no search, which in some calendars costs seconds.
+   */
+  private rscaleNeverMatches(): boolean {
+    const {freq, byDay, byMonthDay, skip} = this.opts;
+    // The number of steps is not the number of iterations when DAILY skips dates.
+    if (freq === 'DAILY' || !Number.isSafeInteger(this.maxIterations) || this.maxIterations < 0) return false;
+    const monthDays = rscaleCalendars.get(this.opts.rscale!)!.monthDays;
+    if (freq !== 'WEEKLY' && skip === 'OMIT' && byMonthDay?.every((day) => Math.abs(day) > monthDays)) return true;
+
+    // SKIP can add the day before and after a month, and the month before and after a year.
+    const yearly = freq === 'YEARLY';
+    const moved = skip === 'OMIT' ? 0 : 2;
+    const span =
+      (yearly ? RSCALE_MAX_YEAR_DAYS : freq === 'MONTHLY' ? monthDays : 7) + moved * (yearly ? monthDays + 1 : 1);
+    let size = span;
+    if (byDay) size = Math.min(size, (Math.ceil(span / 7) + moved) * (this.allByDayIsoDays?.length ?? 7));
+    if (byMonthDay && yearly) size = Math.min(size, (13 + moved) * byMonthDay.length);
+    const cost = this.missedSetPositionCost(size * this.timesPerDate);
+    return cost !== null && cost * this.maxIterations <= this.maxCandidateEvaluations;
+  }
+
+  private rscaleWeekDates(calId: string, weekStart: Temporal.PlainDate): number[] {
+    const weekdays = this.allByDayIsoDays ?? [this.originalDtstart.dayOfWeek];
+    return weekdays
+      .map((isoDay) => weekStart.add({days: (isoDay - this.rscaleWeekStartDay + 7) % 7}))
+      .filter(
+        (pd) =>
+          this.rscaleMatchesByMonth(pd) && this.rscaleMatchesByYearDay(pd) && this.rscaleMatchesByWeekNo(calId, pd),
+      )
+      .map((pd) => this.rscaleEpochDay(pd));
+  }
+
+  /** YEARLY, MONTHLY, WEEKLY and DAILY rules whose periods and date-level parts are read in the RSCALE calendar. */
+  private _allRscalePeriods(
+    calId: string,
     iterator?: InternalRRuleTemporalIterator,
     queryLowerBound?: Temporal.ZonedDateTime,
   ): Temporal.ZonedDateTime[] {
-    const calId = this.getRscaleCalendarId();
-    if (!calId) return this._allFallback(iterator);
-    this.assertRscaleCalendarSupported(calId);
-
     const dates: Temporal.ZonedDateTime[] = [];
     const work = this.createCandidateWorkBudget();
-    let iterationCount = 0;
     const start = this.originalDtstart;
-    const seed = this.toRscaleZdt(start).withCalendar(calId);
-    const interval = this.opts.interval ?? 1;
+    const {freq, interval = 1, until, count, bySetPos, skip} = this.opts;
+    // The dates are ISO dates, except that DAILY rules without a numbered day or week keep DTSTART's calendar.
+    const outputCalendar = freq === 'DAILY' && !this.hasNumberedDays ? start.calendarId : undefined;
+    const finish = () => this.applyCountLimitAndMergeRDates(dates, iterator);
+    if (!this.addDtstartIfNeeded(dates, iterator)) return finish();
 
-    if (!this.addDtstartIfNeeded(dates, iterator)) {
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
+    const localDate = (zdt: Temporal.ZonedDateTime) =>
+      this.toRscaleDate(zdt.withTimeZone(this.generationTimeZone).toPlainDate(), calId);
+    const seed = this.toRscaleDate(start.toPlainDate(), calId);
+    const untilDay = until && this.rscaleEpochDay(localDate(until));
+    const from = localDate(queryLowerBound ?? start);
+    const lowerDay = this.rscaleEpochDay(from);
+
+    // Every period is a whole number of units after DTSTART's own, whatever INTERVAL and the query are.
+    const anchor =
+      freq === 'MONTHLY'
+        ? seed.with({day: 1})
+        : freq === 'WEEKLY'
+          ? seed.subtract({days: (seed.dayOfWeek - this.rscaleWeekStartDay + 7) % 7})
+          : seed;
+    const anchorDay = this.rscaleEpochDay(anchor);
+    const {meanYear, meanMonths} = rscaleCalendars.get(this.opts.rscale!)!;
+    const unitDays =
+      freq === 'YEARLY' ? meanYear : freq === 'MONTHLY' ? meanYear / meanMonths : freq === 'WEEKLY' ? 7 : 1;
+    const seedYear = freq === 'YEARLY' ? seed.year : 0;
+    // Temporal adds months by walking every year between, so it reaches none after one that it cannot calculate.
+    let addsMonths = freq === 'MONTHLY';
+    /** null outside the range of Temporal, undefined when the period cannot be calculated. */
+    const periodStart = (step: number): Temporal.PlainDate | RscaleYear | null | undefined => {
+      const units = step * interval;
+      const first = calculatedOr(() => {
+        if (freq === 'YEARLY') return this.rscaleYear(calId, seedYear + units);
+        if (freq !== 'MONTHLY') return anchor.add({days: units * unitDays});
+        return addsMonths ? anchor.add({months: units}) : undefined;
+      }, undefined);
+      if (first) return first;
+      addsMonths = false;
+      if (anchorDay + units * unitDays > MAX_EPOCH_DAY - RSCALE_ESTIMATE_MARGIN) return null;
+      return freq === 'MONTHLY' ? this.rscaleMonthStartAfter(calId, seed, units) : undefined;
+    };
+    // SKIP=BACKWARD can move a date to the day before its period.
+    const earliestDay = (first: Temporal.PlainDate | RscaleYear | undefined, step: number): number => {
+      const estimate = anchorDay + step * interval * unitDays;
+      if (!first) return Math.floor(estimate) - RSCALE_ESTIMATE_MARGIN;
+      if ('start' in first) return first.start - 1;
+      return freq === 'MONTHLY' ? this.rscaleEpochDay(first) - 1 : estimate;
+    };
+    const maxIterationsError = () => new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+    const daysFromAnchor = (pd: Temporal.PlainDate) => anchor.until(pd, {largestUnit: 'days'}).days;
+
+    // SKIP=FORWARD can move a date of the period before DTSTART's onto DTSTART or later. (A week that crosses
+    // the new year needs no such step: yearlyWeekOffsets() gives its days to the year they fall in.)
+    const firstStep = skip === 'FORWARD' && interval === 1 && (freq === 'MONTHLY' || freq === 'YEARLY') ? -1 : 0;
+    let step = firstStep;
+    if (queryLowerBound && count === undefined) {
+      // SKIP=FORWARD can move a date into the following month or year.
+      const elapsed = Math.floor((lowerDay - anchorDay) / unitDays);
+      const units =
+        freq === 'YEARLY'
+          ? calculatedOr(() => from.year - seedYear, elapsed - 1) - 1
+          : freq === 'MONTHLY'
+            ? calculatedOr(() => anchor.until(from.with({day: 1}), {largestUnit: 'months'}).months, elapsed - 2) - 1
+            : elapsed;
+      step = Math.max(firstStep, Math.floor(units / interval));
+    }
+    if (freq === 'DAILY' && this.allByDayIsoDays?.length) {
+      // INTERVAL can step over every BYDAY weekday, for example in multiples of 7.
+      if (this.findFirstMatchingDailyStep(seed.dayOfWeek, interval, this.allByDayIsoDays) === null) return finish();
     }
 
-    // Determine year range progression based on freq
-    if (this.opts.freq === 'YEARLY') {
-      let yearOffset = 0;
-      while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
+    const emit = (candidate: Temporal.ZonedDateTime) =>
+      this.processOccurrence(candidate, dates, start, iterator, undefined, work);
+    // SKIP can put dates of adjacent periods on one day, where BYSETPOS can select different times of each.
+    // Hold what the next period can still precede, so that COUNT and iterators see chronological instants.
+    const holdShared =
+      Boolean(bySetPos) && interval === 1 && skip !== 'OMIT' && (freq === 'MONTHLY' || freq === 'YEARLY');
+    if (this.rscaleNeverMatches()) {
+      // The search would end at UNTIL or at the end of Temporal's range, or else at this period.
+      const lastStep = step + this.maxIterations;
+      const last = periodStart(lastStep);
+      if (last !== null && (untilDay === undefined || earliestDay(last, lastStep) <= untilDay))
+        throw maxIterationsError();
+      return finish();
+    }
+    let held: Temporal.ZonedDateTime[] = [];
+    const visit = holdShared
+      ? (candidate: Temporal.ZonedDateTime) => {
+          held.push(candidate);
+          return true;
         }
-        const tgtYear = seed.year + yearOffset * interval;
+      : emit;
 
-        let occs: Temporal.PlainDate[] = [];
-
-        const monthsTokens = this.opts.byMonth as Array<number | string> | undefined;
-        const months = this.monthsOfYear(calId, tgtYear);
-
-        if (this.opts.byWeekNo && this.opts.byWeekNo.length > 0) {
-          const yearStart = this.startOfYear(calId, tgtYear);
-          for (const pd of this.yearlyWeekDates(yearStart, false)) {
-            if (this.rscaleMatchesByMonth(calId, pd) && this.rscaleMatchesByYearDay(calId, pd)) {
-              occs.push(this.rscaleDate(pd));
-            }
-          }
-        } else if (this.opts.byYearDay && this.opts.byYearDay.length > 0) {
-          // BYYEARDAY handling without BYWEEKNO
-          const startOfYear = this.startOfYear(calId, tgtYear);
-          const lastDay = this.endOfYear(calId, tgtYear).dayOfYear;
-          for (const d of this.opts.byYearDay) {
-            const target = d > 0 ? d : lastDay + d + 1;
-            if (target < 1 || target > lastDay) continue;
-            let pd = startOfYear.add({days: target - 1});
-            if (monthsTokens && monthsTokens.length > 0) {
-              if (!monthsTokens.some((t) => this.monthMatchesToken(pd.monthCode, t))) continue;
-            }
-            occs.push(this.rscaleDate(pd));
-          }
-        } else if (!monthsTokens || monthsTokens.length === 0) {
-          // Resolve the inherited month and day independently. Constraining
-          // Temporal construction would bypass SKIP=OMIT and move anniversaries.
-          const monthStart = this.rscaleMonth(calId, tgtYear, seed.monthCode, months);
-          const pd = monthStart ? this.applySkipForDay(monthStart, seed.day) : null;
-          if (pd) occs.push(this.rscaleDate(pd));
-        } else {
-          for (const token of monthsTokens) {
-            const monthCode =
-              typeof token === 'number' ? `M${this.pad2(token)}` : `M${this.pad2(parseInt(token, 10))}L`;
-            const monthStart = this.rscaleMonth(calId, tgtYear, monthCode, months);
-            if (monthStart) occs.push(...this.generateMonthlyOccurrencesRscale(calId, monthStart));
-          }
+    for (let iteration = 1; ; iteration++) {
+      const first = periodStart(step);
+      if (first === null) break;
+      const earliest = earliestDay(first, step);
+      if (held.length) {
+        held = sortedUniqueDates(held);
+        while (held.length) {
+          const local = held[0]!.withTimeZone(this.generationTimeZone).toPlainDate();
+          if (this.rscaleEpochDay(local) >= earliest) break;
+          if (!emit(held.shift()!)) return finish();
         }
-
-        // Stream time components without materializing date x time.
-        if (occs.length > 0) {
-          const completed = this.visitPeriodCandidates(
-            occs,
-            (candidate) => this.processOccurrence(candidate, dates, start, iterator, undefined, work),
-            queryLowerBound ?? start,
-            this.opts.until,
-            work,
-          );
-          if (!completed) break;
-        }
-
-        yearOffset++;
-        // Early break if until passed by advancing seed anchor
-        if (this.opts.until && tgtYear > this.toRscaleZdt(this.opts.until).withCalendar(calId).year) break;
       }
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
-    }
+      if (untilDay !== undefined && earliest > untilDay) break;
+      if (iteration > this.maxIterations) throw maxIterationsError();
 
-    // WEEKLY frequency in RSCALE
-    if (this.opts.freq === 'WEEKLY') {
-      const dayMap = weekdayToIsoDay;
-      const wkst = dayMap[(this.opts.wkst || 'MO') as keyof typeof dayMap]!;
-      const tokens = this.opts.byDay?.length
-        ? this.opts.byDay.map((tok) => extractWeekdayToken(tok)).filter((day): day is Weekday => day !== null)
-        : [Object.entries(dayMap).find(([, d]) => d === this.originalDtstart.dayOfWeek)![0]];
+      let days = calculatedOr(() => {
+        if (!first) return [];
+        if ('start' in first) return this.rscaleYearDates(calId, first, seed);
+        if (freq === 'WEEKLY') return this.rscaleWeekDates(calId, first);
+        if (freq === 'DAILY') return this.rscaleDateMatches(calId, first) ? [earliest] : [];
+        if (!this.rscaleMatchesByMonth(first)) return [];
+        const year = this.rscaleYear(calId, first.year);
+        const month = this.rscaleMonthAt(calId, year, first.month - 1);
+        return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
+      }, []);
 
-      // Align to week start at or before seed (use PlainDate)
-      let weekStart = seed.toPlainDate().subtract({days: (seed.dayOfWeek - wkst + 7) % 7});
-
-      while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
-        }
-
-        const occs: Temporal.PlainDate[] = [];
-        for (const tok of tokens) {
-          const targetDow = dayMap[tok as keyof typeof dayMap]!;
-          const pd = weekStart.add({days: (targetDow - wkst + 7) % 7});
-
-          // BYWEEKNO filter if present
-          if (this.opts.byWeekNo && this.opts.byWeekNo.length > 0) {
-            const thursday = weekStart.add({days: (4 - wkst + 7) % 7});
-            const weekYear = thursday.year;
-            const firstStart = this.rscaleFirstWeekStart(calId, weekYear, wkst);
-            const lastWeek = this.rscaleLastWeekCount(calId, weekYear, wkst);
-            const idx = Math.floor(pd.since(firstStart).days / 7) + 1;
-            const match = this.opts.byWeekNo.some((wn) => (wn > 0 ? idx === wn : idx === lastWeek + wn + 1));
-            if (!match) continue;
-          }
-
-          // BYYEARDAY filter if present
-          if (this.opts.byYearDay && this.opts.byYearDay.length > 0) {
-            const last = this.endOfYear(calId, pd.year).dayOfYear;
-            const match = this.opts.byYearDay.some((d) => (d > 0 ? pd.dayOfYear === d : pd.dayOfYear === last + d + 1));
-            if (!match) continue;
-          }
-
-          // BYMONTH filter if present (including leap-month tokens)
-          const monthsTokens = this.opts.byMonth as Array<number | string> | undefined;
-          if (monthsTokens && monthsTokens.length > 0) {
-            if (!monthsTokens.some((t) => this.monthMatchesToken(pd.monthCode, t))) continue;
-          }
-
-          occs.push(this.rscaleDate(pd));
-        }
-
-        if (occs.length) {
-          const completed = this.visitPeriodCandidates(
-            occs,
-            (candidate) => this.processOccurrence(candidate, dates, start, iterator, undefined, work),
-            queryLowerBound ?? start,
-            this.opts.until,
-            work,
-          );
-          if (!completed) return this.applyCountLimitAndMergeRDates(dates, iterator);
-        }
-
-        // Advance to next week
-        weekStart = weekStart.add({weeks: this.opts.interval ?? 1});
-        if (this.rscaleDateAfterUntil(weekStart)) break;
+      // Build Temporal values only for the dates that can be returned. BYSETPOS ranks the others too.
+      const matched = days.length > 0;
+      const missedCost = bySetPos ? this.missedSetPositionCost(new Set(days).size * this.timesPerDate) : null;
+      if (missedCost !== null) {
+        this.recordCandidateEvaluation(work, missedCost);
+        days = [];
+      } else if (!bySetPos) {
+        days = days.filter((day) => day >= lowerDay && (untilDay === undefined || day <= untilDay));
       }
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
-    }
-
-    // MONTHLY frequency in RSCALE
-    if (this.opts.freq === 'MONTHLY') {
-      let cursor = seed.toPlainDate().with({day: 1});
-      while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
-        }
-        const monthStart = cursor;
-
-        // BYMONTH filter if provided
-        let proceed = true;
-        const monthsTokens = this.opts.byMonth as Array<number | string> | undefined;
-        if (monthsTokens && monthsTokens.length > 0) {
-          proceed = monthsTokens.some((tok) => this.monthMatchesToken(monthStart.monthCode, tok));
-        }
-        if (proceed) {
-          const occs = this.generateMonthlyOccurrencesRscale(calId, monthStart);
-          const completed = this.visitPeriodCandidates(
-            occs,
-            (candidate) => this.processOccurrence(candidate, dates, start, iterator, undefined, work),
-            queryLowerBound ?? start,
-            this.opts.until,
-            work,
-          );
-          if (!completed) break;
-        }
-
-        cursor = cursor.add({months: this.opts.interval ?? 1});
-        // stop if UNTIL passed (compare via ISO ZDT from RSCALE date)
-        if (this.rscaleDateAfterUntil(cursor)) break;
+      if (
+        days.length &&
+        !this.visitPeriodCandidates(
+          days.map((day) => this.rscaleDate(day, outputCalendar)),
+          visit,
+          queryLowerBound ?? start,
+          until,
+          work,
+        )
+      ) {
+        return finish();
       }
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
+      step =
+        freq === 'DAILY' && !matched && first && !('start' in first)
+          ? Math.max(step + 1, Math.ceil(daysFromAnchor(this.nextRscaleDateCandidate(calId, first)) / interval))
+          : step + 1;
     }
-
-    // DAILY frequency in RSCALE
-    if (this.opts.freq === 'DAILY') {
-      let pd = seed.toPlainDate();
-      while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
-        }
-
-        if (this.rscaleDateMatches(calId, pd)) {
-          const base = this.rscaleDate(pd);
-          const completed = this.visitPeriodCandidates(
-            [base],
-            (candidate) => this.processOccurrence(candidate, dates, start, iterator, undefined, work),
-            queryLowerBound ?? start,
-            this.opts.until,
-            work,
-          );
-          if (!completed) break;
-        }
-
-        pd = pd.add({days: this.opts.interval ?? 1});
-        if (this.rscaleDateAfterUntil(pd)) break;
-      }
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
-    }
-
-    // HOURLY/MINUTELY frequency in RSCALE (filter days by BYYEARDAY/BYWEEKNO and apply interval)
-    if (this.opts.freq === 'HOURLY' || this.opts.freq === 'MINUTELY') {
-      const unit = this.opts.freq === 'HOURLY' ? 'hour' : 'minute';
-      const unitMs = this.opts.freq === 'HOURLY' ? 3600000 : 60000;
-      const interval = this.opts.interval ?? 1;
-      let pd = seed.toPlainDate();
-      const startInstantMs = this.originalDtstart.toInstant().epochMilliseconds;
-
-      while (true) {
-        if (++iterationCount > this.maxIterations) {
-          throw new Error(`Maximum iterations (${this.maxIterations}) exceeded in all()`);
-        }
-
-        if (this.rscaleDateMatches(calId, pd)) {
-          const base = this.rscaleDate(pd);
-          const completed = this.visitPeriodCandidates(
-            [base],
-            (candidate) => {
-              const delta = candidate.toInstant().epochMilliseconds - startInstantMs;
-              const steps = Math.floor(delta / unitMs);
-              if (steps % interval !== 0) return true;
-              return this.processOccurrence(candidate, dates, start, iterator, undefined, work);
-            },
-            queryLowerBound ?? start,
-            this.opts.until,
-            work,
-          );
-          if (!completed) break;
-        }
-
-        pd = pd.add({days: 1});
-        if (this.rscaleDateAfterUntil(pd)) break;
-      }
-      return this.applyCountLimitAndMergeRDates(dates, iterator);
-    }
-
-    return this._allFallback(iterator);
+    for (const candidate of sortedUniqueDates(held)) if (!emit(candidate)) break;
+    return finish();
   }
 }
