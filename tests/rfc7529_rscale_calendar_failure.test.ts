@@ -80,6 +80,11 @@ describe('RSCALE years that the calendar library cannot calculate', () => {
     expect(between(`FREQ=YEARLY;${rrule}`)).toEqual(expected);
   });
 
+  test('a monthly search can start after them', () => {
+    const rule = parse('FREQ=MONTHLY;BYMONTHDAY=1');
+    expect(day(rule.next(new Date('2059-03-20T00:00:00Z')))).toBe('2059-04-12');
+  });
+
   test('UNTIL inside them ends the rule', () => {
     expect(parse('FREQ=YEARLY;UNTIL=20570601T000000Z').all().map(day).pop()).toBe('2055-01-28');
   });
