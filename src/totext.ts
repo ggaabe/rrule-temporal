@@ -792,13 +792,13 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
   if (byMonth) {
     parts.push(
       data.words.in,
-      // monthNames are Gregorian; another calendar's months are named by number ("month 9", "month 5L")
+      // monthNames are Gregorian; another calendar's months and leap months are named by number ("month 9", "month 5L")
       list(
         byMonth,
         (m) =>
-          opts.rscale && rscaleCalendars.has(opts.rscale)
+          typeof m !== 'number' || (opts.rscale && rscaleCalendars.has(opts.rscale))
             ? numberedMonth(m, data)
-            : data.monthNames[(m as number) - 1]!,
+            : data.monthNames[m - 1]!,
         data.words.and,
       ),
     );

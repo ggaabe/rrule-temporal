@@ -30,6 +30,11 @@ describe('toText: BYMONTH with RSCALE', () => {
     expect(toText(parse('FREQ=YEARLY;BYMONTH=9'), 'en')).toContain('in September');
   });
 
+  test('numbers a leap month in a calendar that has no dates of its own here', () => {
+    const text = toText(parse('RSCALE=DANGI;FREQ=YEARLY;BYMONTH=5L,6'), 'en');
+    expect(text).toContain('in June and month 5L');
+  });
+
   test.each(['FOO', 'JAPANESE', 'BUDDHIST'])(
     'RSCALE=%s has Gregorian dates, so its months keep their names',
     (rscale) => {
