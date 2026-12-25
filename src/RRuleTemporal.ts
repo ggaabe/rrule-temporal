@@ -620,7 +620,7 @@ interface ManualOptions<TOutput extends TemporalZonedDateTimeInput = TemporalZon
   bySecond?: number[];
   /** BYDAY: list of weekdays e.g. ["MO","WE","FR"] */
   byDay?: string[];
-  /** BYMONTH: months of the year (1-12). With RSCALE (RFC 7529) may contain values like "5L". */
+  /** BYMONTH: months of the year (1-12, and 13 with RSCALE=COPTIC). With RSCALE (RFC 7529) may contain values like "5L". */
   byMonth?: Array<number | string>;
   /** BYMONTHDAY: days of the month (1..31 or negative from end) */
   byMonthDay?: number[];

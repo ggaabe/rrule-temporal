@@ -104,7 +104,7 @@ below. These correspond to the recurrence rule parts defined in RFC&nbsp;5545:
 | `byMinute` | Minutes to include (0&ndash;59). |
 | `bySecond` | Seconds to include (0&ndash;59). |
 | `byDay` | List of weekday codes, e.g. `["MO", "WE", "FR"]`. |
-| `byMonth` | Months of the year (1&ndash;12). |
+| `byMonth` | Months of the year (1&ndash;12, and 13 with `RSCALE=COPTIC`). |
 | `byMonthDay` | Days of the month (1&ndash;31 or negative from end). |
 | `byYearDay` | Days of the year (1&ndash;366 or negative from end). |
 | `byWeekNo` | Week numbers (1&ndash;53 or negative from the end). Weeks start on `wkst`. Week 1 contains the fourth day of the year. For `YEARLY`, `interval` and `bySetPos` use the date's calendar year even when its week belongs to another year. |
@@ -278,6 +278,7 @@ Leap months and BYMONTH:
 Supported RSCALE coverage in this library:
 - Frequencies: all of them, in every non‑Gregorian calendar above. The points below are about these calendars. `RSCALE=GREGORIAN` rules are generated like rules without `RSCALE`, apart from `SKIP`.
 - Constraints: `BYMONTH` (including leap tokens), `BYMONTHDAY`, `BYDAY` (weekday tokens; ordinal support at monthly/yearly levels), `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`. They expand or limit as in the table of RFC 5545 section 3.3.10. For example, `BYDAY` limits the days of `BYMONTHDAY`, after `SKIP` has moved them.
+- `MONTHLY`: `BYYEARDAY` and `BYWEEKNO` are ignored. RFC 5545 does not allow them there, and `strict` rejects them.
 - `DAILY`: `BYMONTH`, `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO` and `BYDAY` select days in the RSCALE calendar, and `BYHOUR`/`BYMINUTE`/`BYSECOND` expand each one.
 - Sub‑daily (`HOURLY`, `MINUTELY`, `SECONDLY`):
   - Every `INTERVAL` step of elapsed time since `DTSTART` that falls on a selected day is an occurrence, so `FREQ=HOURLY;BYMONTH=9` gives every hour of the month.
