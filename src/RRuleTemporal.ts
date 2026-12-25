@@ -1352,7 +1352,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     if (!allowedFreqSet.has(opts.freq)) {
       throw new Error(`Invalid FREQ value: ${opts.freq}`);
     }
-    opts.rscale = opts.rscale?.toUpperCase();
+    if (opts.rscale) opts.rscale = opts.rscale.toUpperCase();
     opts.byDay = this.sanitizeByDay(opts.byDay);
     if (opts.wkst) {
       const wkst = opts.wkst.toUpperCase();

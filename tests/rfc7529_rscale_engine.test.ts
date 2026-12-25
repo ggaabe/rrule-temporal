@@ -34,6 +34,12 @@ describe('RSCALE calendars', () => {
     expect(new RRuleTemporal({rruleString: rule.toString()}).toString()).toBe(rule.toString());
   });
 
+  test('options() has no rscale key without RSCALE', () => {
+    expect('rscale' in parse('FREQ=DAILY').options()).toBe(false);
+    expect('rscale' in new RRuleTemporal({freq: 'DAILY', dtstart: at('2025-01-01T09:00')}).options()).toBe(false);
+    expect(parse('RSCALE=islamic;FREQ=DAILY').options().rscale).toBe('ISLAMIC');
+  });
+
   test('BYMONTH=13 is a month of COPTIC only', () => {
     expect(parse('RSCALE=COPTIC;FREQ=YEARLY;BYMONTH=13').options().byMonth).toEqual([13]);
     expect(parse('RSCALE=ISLAMIC;FREQ=YEARLY;BYMONTH=9,13').options().byMonth).toEqual([9]);
