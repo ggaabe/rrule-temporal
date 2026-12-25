@@ -21,6 +21,8 @@ export const weekdayToIsoDay: Record<Weekday, number> = {
 
 /** The most days a year has in any of these calendars: a Hebrew or Chinese year with a leap month. */
 const RSCALE_MAX_YEAR_DAYS = 385;
+/** Fewer days than any year has, so that these can be used without calculating its length. */
+const RSCALE_MIN_YEAR_DAYS = 350;
 /** Holds the years of a search that runs into the default maxIterations, so that repeating it is cheap. */
 const RSCALE_YEAR_CACHE_SIZE = 10_100;
 /** More days than a year has, and than the start of a year can differ from its estimate. */
@@ -34,18 +36,19 @@ interface RscaleSpan {
 interface RscaleMonth extends RscaleSpan {
   readonly code: string;
 }
-interface RscaleYear extends RscaleSpan {
+/** The rest of a year is calculated when a rule needs it, because the calendar library can fail for a part of it. */
+interface RscaleYear {
   readonly year: number;
-  /** The codes and lengths of its months. Years share the codes, because a search can load 10,000 years. */
-  monthCodes?: readonly string[];
-  monthDays?: readonly number[];
-  /** Set when the calendar library fails to calculate its length: `days` covers only the months it can calculate. */
-  readonly partial?: boolean;
+  readonly start: number;
+  days?: number;
+  /** The codes and lengths of its first months */
+  readonly monthCodes: string[];
+  readonly monthDays: number[];
 }
 
 /**
  * The calendar library can throw a RangeError for some years inside the range of Temporal, because the Intl data
- * of the runtime does. A rule leaves out the dates that need such a year and goes on with the others.
+ * of the runtime does. A rule leaves out what it cannot calculate and goes on.
  */
 function calculatedOr<T, U>(calculate: () => T, otherwise: U): T | U {
   try {
@@ -1076,7 +1079,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   private yearlyDaysNeverMatchCache?: boolean;
   private static readonly rscaleCalendarSupport: Record<string, boolean> = {};
   private static readonly rscaleYearCache = new Map<string, RscaleYear>();
-  private static readonly rscaleMonthCodes = new Map<string, readonly string[]>();
+  private static readonly rscaleMonthCodes = new Map<string, string>();
 
   /**
    * Normalize a ZonedDateTime to the polyfill implementation.
@@ -9836,121 +9839,91 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return false;
   }
 
-  /** The epoch days of a calendar year. Dates inside it are then integer arithmetic. */
+  /** A calendar year by its first epoch day. Dates inside it are then integer arithmetic. */
   private rscaleYear(calId: string, year: number): RscaleYear {
     const cache = RRuleTemporal.rscaleYearCache;
     const key = `${calId}:${year}`;
     let entry = cache.get(key);
     if (!entry) {
-      const first = this.startOfYear(calId, year);
-      const start = this.rscaleEpochDay(first);
-      const length = calculatedOr(() => first.daysInYear, null);
-      if (length === null) {
-        const {codes, lengths} = this.calculateRscaleMonths(calId, year, Infinity);
-        const days = lengths.reduce((sum, monthDays) => sum + monthDays, 0);
-        return {year, start, days, monthCodes: codes, monthDays: lengths, partial: true}; // Not cached
-      }
-      entry = {year, start, days: length};
+      entry = {year, start: this.rscaleEpochDay(this.startOfYear(calId, year)), monthCodes: [], monthDays: []};
       if (cache.size >= RSCALE_YEAR_CACHE_SIZE) cache.delete(cache.keys().next().value!); // The oldest
       cache.set(key, entry);
     }
     return entry;
   }
 
-  /** The months of a year, up to the first that cannot be calculated. */
-  private calculateRscaleMonths(calId: string, year: number, yearDays: number) {
-    const codes: string[] = [];
-    const lengths: number[] = [];
-    let days = 0;
-    for (let month = 1; days < yearDays; month++) {
-      const next = calculatedOr(() => {
-        const first = PolyfillTemporal.PlainDate.from(
-          {calendar: calId, year, month, day: 1},
-          {overflow: 'reject'}, // A partial year ends at the month it does not have
-        );
-        return {code: first.monthCode, days: first.daysInMonth};
-      }, null);
-      if (!next) break;
-      codes.push(next.code);
-      lengths.push(next.days);
-      days += next.days;
-    }
-    return {codes, lengths, days};
+  private rscaleYearDays(calId: string, year: RscaleYear): number {
+    return (year.days ??= this.startOfYear(calId, year.year).daysInYear);
   }
 
-  private rscaleMonths(calId: string, year: RscaleYear): RscaleMonth[] {
-    let {monthCodes, monthDays} = year;
-    if (!monthCodes || !monthDays) {
-      const {codes, lengths, days} = this.calculateRscaleMonths(calId, year.year, year.days);
-      monthCodes = codes;
-      monthDays = lengths;
-      // The last year ends outside the range of Temporal. Any other missing month is a failure, not to be kept.
-      if (days >= year.days || year.start + days > MAX_EPOCH_DAY) {
-        const shared = RRuleTemporal.rscaleMonthCodes;
-        const key = codes.join();
-        if (!shared.has(key)) shared.set(key, codes);
-        year.monthCodes = shared.get(key);
-        year.monthDays = lengths;
-      }
-    }
+  /** The months of a year, each calculated when it is reached. */
+  private *rscaleMonths(calId: string, year: RscaleYear): Generator<RscaleMonth, void> {
+    const {monthCodes, monthDays} = year;
     let start = year.start;
-    return monthDays.map((days, index) => {
-      const month = {code: monthCodes[index]!, start, days};
+    for (let index = 0; ; index++) {
+      if (index === monthDays.length) {
+        if (index >= 12 && start >= year.start + this.rscaleYearDays(calId, year)) return;
+        const first = PolyfillTemporal.PlainDate.from({calendar: calId, year: year.year, month: index + 1, day: 1});
+        const {monthCode, daysInMonth} = first;
+        // Years share the codes, because a search can load 10,000 years.
+        const shared = RRuleTemporal.rscaleMonthCodes;
+        if (!shared.has(monthCode)) shared.set(monthCode, monthCode);
+        monthCodes.push(shared.get(monthCode)!);
+        monthDays.push(daysInMonth);
+      }
+      const days = monthDays[index]!;
+      yield {code: monthCodes[index]!, start, days};
       start += days;
-      return month;
-    });
+    }
   }
 
-  private rscaleMonth(calId: string, year: RscaleYear, monthCode: string): RscaleMonth | null {
-    const months = this.rscaleMonths(calId, year);
-    const exact = months.find((month) => month.code === monthCode);
-    if (exact) return exact;
-    const last = months[months.length - 1];
-    if (!last) return null;
-    // Only a leap month can be missing. But a year can end early, at the end of the range of Temporal or at
-    // a month that cannot be calculated, and its later months are not there to be moved.
-    const complete = !year.partial && last.start + last.days >= year.start + year.days;
-    if (this.opts.skip === 'BACKWARD') {
-      const earlier: RscaleMonth | undefined = months.filter((month) => month.code < monthCode).slice(-1)[0];
-      if (!earlier) return null; // An invalid token, such as 0L
-      return earlier === last && !complete ? null : earlier;
-    }
-    if (this.opts.skip === 'FORWARD') {
-      const later = months.find((month) => month.code > monthCode);
-      if (later || !complete) return later ?? null;
-      return this.rscaleMonths(calId, this.rscaleYear(calId, year.year + 1))[0] ?? null;
-    }
+  private rscaleMonthAt(calId: string, year: RscaleYear, index: number): RscaleMonth | null {
+    for (const month of this.rscaleMonths(calId, year)) if (index-- === 0) return month;
     return null;
   }
 
+  private rscaleMonth(calId: string, year: RscaleYear, monthCode: string): RscaleMonth | null {
+    const {skip} = this.opts;
+    let earlier: RscaleMonth | null = null;
+    for (const month of this.rscaleMonths(calId, year)) {
+      if (month.code === monthCode) return month;
+      if (month.code > monthCode) return skip === 'FORWARD' ? month : skip === 'BACKWARD' ? earlier : null;
+      earlier = month;
+    }
+    if (skip === 'FORWARD') return this.rscaleMonthAt(calId, this.rscaleYear(calId, year.year + 1), 0);
+    return skip === 'BACKWARD' ? earlier : null;
+  }
+
   /** The first day of the month that is `months` after the month of `seed`, across years that cannot be calculated. */
-  private rscaleMonthStartAfter(calId: string, seed: Temporal.PlainDate, months: number): Temporal.PlainDate {
+  private rscaleMonthStartAfter(
+    calId: string,
+    seed: Temporal.PlainDate,
+    months: number,
+  ): Temporal.PlainDate | undefined {
     const {meanYear, meanMonths} = rscaleCalendars.get(this.opts.rscale!)!;
     const seedStart = this.rscaleYear(calId, seed.year).start;
     const target = seed.month - 1 + months; // Counted from the start of the seed's year
     const estimate = seed.year + Math.floor(target / meanMonths);
     for (let number = estimate - 1; number <= estimate + 1; number++) {
-      const year = calculatedOr(() => this.rscaleYear(calId, number), null);
-      if (!year) continue;
-      const monthsBefore = Math.round(((year.start - seedStart) / meanYear) * meanMonths);
-      const month = this.rscaleMonths(calId, year)[target - monthsBefore];
+      const month = calculatedOr(() => {
+        const year = this.rscaleYear(calId, number);
+        return this.rscaleMonthAt(calId, year, target - Math.round(((year.start - seedStart) / meanYear) * meanMonths));
+      }, null);
       if (month) return this.toRscaleDate(this.rscaleDate(month.start), calId);
     }
-    throw new RangeError('The month cannot be calculated');
+    return undefined;
   }
 
   /** The month of a day in `year`, or of the day before or after it. */
   private rscaleMonthOf(calId: string, year: RscaleYear, day: number): RscaleMonth {
-    const months = this.rscaleMonths(calId, this.rscaleYearOf(calId, year, day));
-    const month = months.find((month) => day < month.start + month.days);
-    if (!month) throw new RangeError('Out-of-bounds date'); // As Temporal does
-    return month;
+    if (day < year.start) return this.rscaleMonthOf(calId, this.rscaleYear(calId, year.year - 1), day);
+    for (const month of this.rscaleMonths(calId, year)) if (day < month.start + month.days) return month;
+    return this.rscaleMonthOf(calId, this.rscaleYear(calId, year.year + 1), day);
   }
 
   private rscaleYearOf(calId: string, year: RscaleYear, day: number): RscaleYear {
     if (day < year.start) return this.rscaleYear(calId, year.year - 1);
-    if (day < year.start + year.days) return year;
-    if (year.partial) throw new RangeError('The year of the day cannot be calculated');
+    if (day < year.start + RSCALE_MIN_YEAR_DAYS || day < year.start + this.rscaleYearDays(calId, year)) return year;
     return this.rscaleYear(calId, year.year + 1);
   }
 
@@ -9993,12 +9966,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const wkst = this.rscaleWeekStartDay;
     // A week belongs to the year that has at least four of its days, so the one with its fourth day
     const weekStart = this.rscaleEpochDay(pd) - ((pd.dayOfWeek - wkst + 7) % 7);
-    const {start, days, partial} = this.rscaleYearOf(calId, this.rscaleYear(calId, pd.year), weekStart + 3);
+    const year = this.rscaleYearOf(calId, this.rscaleYear(calId, pd.year), weekStart + 3);
     const firstWeekOf = (yearStart: number) => yearStart + firstWeekOffset(isoDayOfWeekOfEpochDay(yearStart), wkst);
-    const firstStart = firstWeekOf(start);
-    const lastWeek = (firstWeekOf(start + days) - firstStart) / 7;
-    const idx = (weekStart - firstStart) / 7 + 1;
-    return list.some((wn) => (wn > 0 ? idx === wn : !partial && idx === lastWeek + wn + 1));
+    const index = (weekStart - firstWeekOf(year.start)) / 7;
+    if (list.includes(index + 1)) return true;
+    if (!list.some((week) => week < 0)) return false;
+    return list.includes((weekStart - firstWeekOf(year.start + this.rscaleYearDays(calId, year))) / 7);
   }
 
   private rscaleMatchesByMonth(pd: Temporal.PlainDate): boolean {
@@ -10025,13 +9998,14 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const tokens = this.parsedByDayTokens.filter((token) => token.isoDay === isoDay);
     if (!tokens.length) return false;
     if (tokens.some((token) => token.ord === 0)) return true;
-    const span =
-      this.opts.freq === 'MONTHLY' || this.opts.byMonth
-        ? this.rscaleMonthOf(calId, year, day)
-        : this.rscaleYearOf(calId, year, day);
+    const inMonth = this.opts.freq === 'MONTHLY' || this.opts.byMonth;
+    const span = inMonth ? this.rscaleMonthOf(calId, year, day) : this.rscaleYearOf(calId, year, day);
     const nth = Math.floor((day - span.start) / 7) + 1;
-    const nthLast = -Math.floor((span.start + span.days - 1 - day) / 7) - 1;
-    return tokens.some((token) => token.ord === nth || (token.ord === nthLast && !('partial' in span)));
+    if (tokens.some((token) => token.ord === nth)) return true;
+    if (!tokens.some((token) => token.ord < 0)) return false;
+    const days = 'code' in span ? span.days : this.rscaleYearDays(calId, span);
+    const nthLast = -Math.floor((span.start + days - 1 - day) / 7) - 1;
+    return tokens.some((token) => token.ord === nthLast);
   }
 
   private rscaleMatchesByMonthDay(pd: Temporal.PlainDate): boolean {
@@ -10110,28 +10084,32 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
   }
 
   /** rscaleMonthDay() for a day of the year. BYMONTH and BYMONTHDAY match no day that the year does not have. */
-  private rscaleYearDay(year: RscaleYear, day: number): number | null {
+  private rscaleYearDay(calId: string, year: RscaleYear, day: number): number | null {
     const {byMonth, byMonthDay, rscale, skip} = this.opts;
-    const target = day > 0 ? day : year.days + day + 1;
-    if (target >= 1 && target <= year.days && (day > 0 || !year.partial)) return year.start + target - 1;
-    if (year.partial || byMonth || byMonthDay || !rscaleCalendars.get(rscale!)!.skipYearDay) return null;
-    if (skip === 'BACKWARD') return target < 1 ? year.start - 1 : year.start + year.days - 1;
-    if (skip === 'FORWARD') return target < 1 ? year.start : year.start + year.days;
+    if (day > 0 && day <= RSCALE_MIN_YEAR_DAYS) return year.start + day - 1;
+    const days = this.rscaleYearDays(calId, year);
+    const target = day > 0 ? day : days + day + 1;
+    if (target >= 1 && target <= days) return year.start + target - 1;
+    if (byMonth || byMonthDay || !rscaleCalendars.get(rscale!)!.skipYearDay) return null;
+    if (skip === 'BACKWARD') return target < 1 ? year.start - 1 : year.start + days - 1;
+    if (skip === 'FORWARD') return target < 1 ? year.start : year.start + days;
     return null; // OMIT
   }
 
-  /** BYDAY as an expansion of a month or year, with ordinals counted within it. */
-  private rscaleWeekdaysOf(span: RscaleSpan): number[] {
+  /**
+   * BYDAY as an expansion of a month or year, with ordinals counted within it. Negative ones count from the end:
+   * NaN for `lengthFromEnd` leaves them out.
+   */
+  private rscaleWeekdaysOf(start: number, length: number, lengthFromEnd = length): number[] {
     const out: number[] = [];
-    const firstWeekday = isoDayOfWeekOfEpochDay(span.start);
+    const firstWeekday = isoDayOfWeekOfEpochDay(start);
     for (const {ord, isoDay} of this.parsedByDayTokens ?? []) {
-      if (ord < 0 && 'partial' in span) continue;
       const offset = (isoDay - firstWeekday + 7) % 7;
-      const count = Math.ceil((span.days - offset) / 7);
+      const count = Math.ceil(((ord < 0 ? lengthFromEnd : length) - offset) / 7);
       const from = ord === 0 ? 0 : ord > 0 ? ord - 1 : count + ord;
       const to = ord === 0 ? count - 1 : from;
       for (let index = Math.max(from, 0); index <= to && index < count; index++) {
-        out.push(span.start + offset + 7 * index);
+        out.push(start + offset + 7 * index);
       }
     }
     return out;
@@ -10139,66 +10117,66 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
   /** The epoch days of `days` in one month. BYDAY tests each after SKIP has moved it (RFC 7529 section 4.1). */
   private rscaleMonthDays(calId: string, year: RscaleYear, month: RscaleMonth, days: number[]): number[] {
-    const matchesByDay = (day: number) => calculatedOr(() => this.rscaleMatchesPeriodByDay(calId, year, day), false);
     return days
       .map((day) => this.rscaleMonthDay(month, day))
-      .filter((day): day is number => day !== null && matchesByDay(day));
+      .filter((day): day is number => day !== null && this.rscaleMatchesPeriodByDay(calId, year, day));
   }
 
   private rscaleMonthDates(calId: string, year: RscaleYear, month: RscaleMonth, seedDay: number): number[] {
     const {byDay, byMonthDay} = this.opts;
-    if (byDay && !byMonthDay) return this.rscaleWeekdaysOf(month);
+    if (byDay && !byMonthDay) return this.rscaleWeekdaysOf(month.start, month.days);
     return this.rscaleMonthDays(calId, year, month, byMonthDay ?? [seedDay]);
   }
 
   private rscaleYearDates(calId: string, year: RscaleYear, seed: Temporal.PlainDate): number[] {
     const {byDay, byMonth, byMonthDay, byWeekNo, byYearDay} = this.opts;
-    const matchesMonthParts = (day: number) =>
-      calculatedOr(() => this.rscaleMatchesMonthParts(calId, year, day), false);
     if (byWeekNo) {
-      // The weeks of a year are numbered from both ends, and NaN matches no number.
-      if (year.partial) return [];
-      const daysOf = (number: number) => {
-        const other = calculatedOr(() => this.rscaleYear(calId, number), null);
-        return other && !other.partial ? other.days : NaN;
-      };
+      const days = this.rscaleYearDays(calId, year);
+      // The years around it number the days before its first week and after its last one.
+      const daysOf = (number: number) =>
+        calculatedOr(() => this.rscaleYearDays(calId, this.rscaleYear(calId, number)), NaN);
       // With another day part to limit the week, DTSTART's weekday does not.
       return this.yearlyWeekOffsets(
         isoDayOfWeekOfEpochDay(year.start),
-        year.days,
+        days,
         daysOf(year.year - 1),
         daysOf(year.year + 1),
         Boolean(byMonthDay || byYearDay),
       )
-        .filter((offset) => !byYearDay || matchesNumericList(offset + 1, byYearDay, year.days))
+        .filter((offset) => !byYearDay || matchesNumericList(offset + 1, byYearDay, days))
         .map((offset) => year.start + offset)
-        .filter(matchesMonthParts);
+        .filter((day) => this.rscaleMatchesMonthParts(calId, year, day));
     }
     if (byYearDay) {
       return byYearDay
-        .map((day) => this.rscaleYearDay(year, day))
+        .map((day) => this.rscaleYearDay(calId, year, day))
         .filter(
           (day): day is number =>
             day !== null &&
-            matchesMonthParts(day) &&
-            calculatedOr(() => this.rscaleMatchesPeriodByDay(calId, year, day), false),
+            this.rscaleMatchesMonthParts(calId, year, day) &&
+            this.rscaleMatchesPeriodByDay(calId, year, day),
         );
     }
-    if (!byMonth && byDay && !byMonthDay) return this.rscaleWeekdaysOf(year);
-    if (!byMonth && byMonthDay) {
-      return this.rscaleMonths(calId, year).flatMap((month) => this.rscaleMonthDays(calId, year, month, byMonthDay));
+    if (!byMonth && byDay && !byMonthDay) {
+      const days = calculatedOr(() => this.rscaleYearDays(calId, year), null);
+      return this.rscaleWeekdaysOf(year.start, days ?? RSCALE_MIN_YEAR_DAYS, days ?? NaN);
     }
     // Resolve an inherited month and day independently. Constraining Temporal
     // construction would bypass SKIP=OMIT and move anniversaries.
-    const monthCodes = byMonth
+    const monthOf = (monthCode: string) => () => this.rscaleMonth(calId, year, monthCode);
+    const months = byMonth
       ? (byMonth as Array<number | string>).map((token) =>
-          typeof token === 'number' ? `M${this.pad2(token)}` : `M${this.pad2(parseInt(token, 10))}L`,
+          monthOf(typeof token === 'number' ? `M${this.pad2(token)}` : `M${this.pad2(parseInt(token, 10))}L`),
         )
-      : [seed.monthCode];
-    return monthCodes.flatMap((monthCode) => {
-      const month = calculatedOr(() => this.rscaleMonth(calId, year, monthCode), null);
-      return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
-    });
+      : byMonthDay
+        ? Array.from({length: 13}, (_, index) => () => this.rscaleMonthAt(calId, year, index))
+        : [monthOf(seed.monthCode)];
+    return months.flatMap((find) =>
+      calculatedOr(() => {
+        const month = find();
+        return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
+      }, []),
+    );
   }
 
   /** How many times each date has: BYHOUR x BYMINUTE x BYSECOND. */
@@ -10243,12 +10221,9 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const weekdays = this.allByDayIsoDays ?? [this.originalDtstart.dayOfWeek];
     return weekdays
       .map((isoDay) => weekStart.add({days: (isoDay - this.rscaleWeekStartDay + 7) % 7}))
-      .filter((pd) =>
-        calculatedOr(
-          () =>
-            this.rscaleMatchesByMonth(pd) && this.rscaleMatchesByYearDay(pd) && this.rscaleMatchesByWeekNo(calId, pd),
-          false,
-        ),
+      .filter(
+        (pd) =>
+          this.rscaleMatchesByMonth(pd) && this.rscaleMatchesByYearDay(pd) && this.rscaleMatchesByWeekNo(calId, pd),
       )
       .map((pd) => this.rscaleEpochDay(pd));
   }
@@ -10292,18 +10267,15 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     /** null outside the range of Temporal, undefined when the period cannot be calculated. */
     const periodStart = (step: number): Temporal.PlainDate | RscaleYear | null | undefined => {
       const units = step * interval;
-      try {
+      const first = calculatedOr(() => {
         if (freq === 'YEARLY') return this.rscaleYear(calId, seedYear + units);
         if (freq !== 'MONTHLY') return anchor.add({days: units * unitDays});
-        if (addsMonths) return anchor.add({months: units});
-      } catch (error) {
-        if (!(error instanceof RangeError)) throw error;
-        addsMonths = false;
-      }
+        return addsMonths ? anchor.add({months: units}) : undefined;
+      }, undefined);
+      if (first) return first;
+      addsMonths = false;
       if (anchorDay + units * unitDays > MAX_EPOCH_DAY - RSCALE_ESTIMATE_MARGIN) return null;
-      return freq === 'MONTHLY'
-        ? calculatedOr(() => this.rscaleMonthStartAfter(calId, seed, units), undefined)
-        : undefined;
+      return freq === 'MONTHLY' ? this.rscaleMonthStartAfter(calId, seed, units) : undefined;
     };
     // SKIP=BACKWARD can move a date to the day before its period.
     const earliestDay = (first: Temporal.PlainDate | RscaleYear | undefined, step: number): number => {
@@ -10372,18 +10344,16 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       if (untilDay !== undefined && earliest > untilDay) break;
       if (iteration > this.maxIterations) throw maxIterationsError();
 
-      let days: number[];
-      if (!first) days = [];
-      else if ('start' in first) days = this.rscaleYearDates(calId, first, seed);
-      else if (freq === 'MONTHLY') {
-        days = calculatedOr(() => {
-          if (!this.rscaleMatchesByMonth(first)) return [];
-          const year = this.rscaleYear(calId, first.year);
-          const month = this.rscaleMonths(calId, year)[first.month - 1];
-          return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
-        }, []);
-      } else if (freq === 'WEEKLY') days = this.rscaleWeekDates(calId, first);
-      else days = this.rscaleDateMatches(calId, first) ? [earliest] : [];
+      let days = calculatedOr(() => {
+        if (!first) return [];
+        if ('start' in first) return this.rscaleYearDates(calId, first, seed);
+        if (freq === 'WEEKLY') return this.rscaleWeekDates(calId, first);
+        if (freq === 'DAILY') return this.rscaleDateMatches(calId, first) ? [earliest] : [];
+        if (!this.rscaleMatchesByMonth(first)) return [];
+        const year = this.rscaleYear(calId, first.year);
+        const month = this.rscaleMonthAt(calId, year, first.month - 1);
+        return month ? this.rscaleMonthDates(calId, year, month, seed.day) : [];
+      }, []);
 
       // Build Temporal values only for the dates that can be returned. BYSETPOS ranks the others too.
       const matched = days.length > 0;
