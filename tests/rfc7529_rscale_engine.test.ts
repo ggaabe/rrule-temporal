@@ -749,3 +749,59 @@ describe('RSCALE queries far from DTSTART', () => {
     expect(rule.previous(at('2025-01-01T09:00', 'UTC'))).toBeNull();
   });
 });
+
+describe('RSCALE boundaries', () => {
+  test('includeDtstart adds a DTSTART that matches only in the Gregorian calendar', () => {
+    const rule = new RRuleTemporal({
+      rruleString: 'DTSTART:20250901T090000Z\nRRULE:RSCALE=ISLAMIC;FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=1;COUNT=2',
+      includeDtstart: true,
+    });
+    expect(rule.all().map(day)).toEqual(['2025-09-01', '2026-02-18']);
+  });
+
+  test('includeDtstart does not repeat a DTSTART that matches only in the RSCALE calendar', () => {
+    const rule = new RRuleTemporal({
+      rruleString: 'DTSTART:20250301T090000Z\nRRULE:RSCALE=ISLAMIC;FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=1;COUNT=2',
+      includeDtstart: true,
+    });
+    expect(rule.all().map(day)).toEqual(['2025-03-01', '2026-02-18']);
+  });
+
+  test('day 1 belongs to its own month when BYMONTH limits BYYEARDAY', () => {
+    // Day 31 of a Coptic year is day 1 of month 2.
+    const rule = (month: number) => parse(`RSCALE=COPTIC;FREQ=YEARLY;BYYEARDAY=31;BYMONTH=${month};COUNT=2`);
+    expect(rule(2).all().map(fields('coptic'))).toEqual(['M02-1', 'M02-1']);
+    expect(rule(2).all().map(day)).toEqual(['2025-10-11', '2026-10-11']);
+  });
+
+  test('BYDAY=5MO skips a month that has four Mondays', () => {
+    const calendar = fields('islamic-civil');
+    const dates = first(parse('RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;BYDAY=5MO'), 24);
+    // The fifth Monday is on day 29 or 30.
+    expect(dates.map(calendar).every((value) => /-(29|30)$/.test(value))).toBe(true);
+  });
+
+  test('a query more than maxIterations periods after DTSTART starts near the query', () => {
+    const rule = parse('RSCALE=HEBREW;FREQ=DAILY', '19000101T090000', 'UTC');
+    expect(minute(rule.next(at('2025-01-01T12:00', 'UTC')))).toBe('2025-01-02T09:00');
+  });
+
+  test('BYSETPOS dates that SKIP=BACKWARD moves to the end of the month before stay in order', () => {
+    const rule = parse(
+      'RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;SKIP=BACKWARD;BYMONTHDAY=-30,-1;BYHOUR=9,17;BYSETPOS=1,-1',
+      '20250727T090000',
+      'UTC',
+    );
+    const dates = first(rule, 40).map(String);
+    expect(dates).toEqual([...new Set(dates)].sort());
+    // Months 2 and 4 have 29 days, so their day -30 is the last day of the month before.
+    expect(dates.slice(0, 6).map((date) => date.slice(0, 16))).toEqual([
+      '2025-08-24T17:00',
+      '2025-08-25T09:00',
+      '2025-09-23T09:00',
+      '2025-09-23T17:00',
+      '2025-10-22T17:00',
+      '2025-10-23T09:00',
+    ]);
+  });
+});

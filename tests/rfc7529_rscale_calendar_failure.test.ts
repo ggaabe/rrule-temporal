@@ -1,4 +1,5 @@
 import {RRuleTemporal} from '../src';
+import {PolyfillTemporal} from '../src/temporal-impl';
 
 // The calendar library reads the Chinese calendar from Intl. With Bun 1.5.0 it cannot calculate the years 2056 and
 // 2057 (2056-02-15 to 2058-01-23), nor the length of 2055. It fails in the same way when Intl refuses two months of 2057.
@@ -53,6 +54,7 @@ describe('RSCALE years that the calendar library cannot calculate', () => {
     // Positions from the end need the length of the year, and so do the week numbers of a YEARLY rule.
     ['YEARLY;BYYEARDAY=-1', ['2055-01-27', '2059-02-11']],
     ['DAILY;BYYEARDAY=-1', ['2055-01-27', '2059-02-11']],
+    ['WEEKLY;BYWEEKNO=-1;BYDAY=MO', ['2055-01-18', '2059-02-03']],
     ['YEARLY;BYDAY=2MO,-1MO', ['2055-01-25', '2055-02-08', '2058-02-04', '2059-02-10', '2059-02-24']],
     ['YEARLY;BYWEEKNO=2;BYDAY=MO', ['2058-01-28', '2059-02-17']],
     // SKIP does not move month 12 of 2055, which exists but cannot be calculated.
@@ -81,4 +83,22 @@ describe('RSCALE years that the calendar library cannot calculate', () => {
       [...known, '2056-01-17', '2056-02-15', '2057-01-05', '2057-02-04', '2057-12-26'].sort(),
     );
   });
+});
+
+test('a single RSCALE month that cannot be calculated is not moved by SKIP, and is not kept', () => {
+  const {from} = PolyfillTemporal.PlainDate;
+  const spy = vi.spyOn(PolyfillTemporal.PlainDate, 'from').mockImplementation((item, options) => {
+    if (typeof item === 'object' && 'year' in item && item.year === 1450 && item.month === 12) throw new RangeError();
+    return from.call(PolyfillTemporal.PlainDate, item, options);
+  });
+  const dates = (skip: string) =>
+    new RRuleTemporal({
+      rruleString: `DTSTART:20270101T090000Z\nRRULE:RSCALE=ISLAMIC-CIVIL;FREQ=YEARLY;SKIP=${skip};BYMONTH=12;BYMONTHDAY=1;UNTIL=20310101T000000Z`,
+    })
+      .all()
+      .map(day);
+  for (const skip of ['OMIT', 'BACKWARD', 'FORWARD'])
+    expect(dates(skip)).toEqual(['2027-05-08', '2028-04-26', '2030-04-05']);
+  spy.mockRestore();
+  expect(dates('OMIT')).toEqual(['2027-05-08', '2028-04-26', '2029-04-15', '2030-04-05']);
 });
