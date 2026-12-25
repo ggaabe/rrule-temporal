@@ -1505,6 +1505,11 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     return this.getRscaleCalendarId() ? this.tzid : this.originalDtstart.timeZoneId;
   }
 
+  /** Whether a part selects days by their number in a month or year, or by the number of their week. */
+  private get hasNumberedDays(): boolean {
+    return Boolean(this.opts.byMonthDay || this.opts.byYearDay || this.opts.byWeekNo);
+  }
+
   private timeOfDayNanoseconds(date: Temporal.ZonedDateTime): number {
     return (
       ((date.hour * 60 * 60 + date.minute * 60 + date.second) * 1_000 + date.millisecond) * 1_000_000 +
@@ -6943,7 +6948,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
 
     const {freq, byHour, byMinute, bySecond, bySetPos} = this.opts;
     const rscaleCalendar = this.getRscaleCalendarId();
-    const zone = this.generationTimeZone;
+    // Other rules with an RSCALE calendar stay in the zone of DTSTART, like those without one.
+    const zone = rscaleCalendar && this.hasNumberedDays ? this.tzid : start.timeZoneId;
     const calendar = start.calendarId;
     const resolver = zone === this.tzid ? this.getZoneResolver() : getZoneOffsetResolver(zone);
     const unitNanoseconds = freq === 'HOURLY' ? NS_PER_HOUR : freq === 'MINUTELY' ? NS_PER_MINUTE : NS_PER_SECOND;
@@ -10257,8 +10263,7 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
     const start = this.originalDtstart;
     const {freq, interval = 1, until, count, bySetPos, skip} = this.opts;
     // The dates are ISO dates, except that DAILY rules without a numbered day or week keep DTSTART's calendar.
-    const {byMonthDay, byYearDay, byWeekNo} = this.opts;
-    const outputCalendar = freq === 'DAILY' && !byMonthDay && !byYearDay && !byWeekNo ? start.calendarId : undefined;
+    const outputCalendar = freq === 'DAILY' && !this.hasNumberedDays ? start.calendarId : undefined;
     const finish = () => this.applyCountLimitAndMergeRDates(dates, iterator);
     if (!this.addDtstartIfNeeded(dates, iterator)) return finish();
 

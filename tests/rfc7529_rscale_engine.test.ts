@@ -258,6 +258,22 @@ describe('RSCALE time zone', () => {
       '2025-03-01T02:00:00+13:00[Pacific/Auckland]',
     ]);
   });
+
+  test.each([
+    ['HOURLY', {}, ['2025-01-06T20:00:00+00:00[UTC]', '2025-01-06T21:00:00+00:00[UTC]']],
+    ['HOURLY', {byDay: ['TU']}, ['2025-01-07T00:00:00+00:00[UTC]', '2025-01-07T01:00:00+00:00[UTC]']],
+    ['MINUTELY', {byHour: [9]}, ['2025-01-07T09:00:00+00:00[UTC]', '2025-01-07T09:01:00+00:00[UTC]']],
+    ['SECONDLY', {}, ['2025-01-06T20:00:00+00:00[UTC]', '2025-01-06T20:00:01+00:00[UTC]']],
+    // Month day 7 of the Hebrew month begins with 2025-01-07 in Tokyo.
+    ['HOURLY', {byMonthDay: [7]}, ['2025-01-07T05:00:00+09:00[Asia/Tokyo]', '2025-01-07T06:00:00+09:00[Asia/Tokyo]']],
+  ] as [Freq, Partial<ManualParts>, string[]][])(
+    'is that of DTSTART in %s rules without a numbered day: %j',
+    (freq, parts, expected) => {
+      const dtstart = at('2025-01-06T20:00', 'UTC');
+      const rule = new RRuleTemporal({freq, ...parts, rscale: 'HEBREW', tzid: 'Asia/Tokyo', dtstart});
+      expect(first(rule, 2).map(String)).toEqual(expected);
+    },
+  );
 });
 
 describe('RSCALE calendar of the returned dates', () => {
