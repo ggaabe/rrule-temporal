@@ -44,13 +44,14 @@ interface RscaleYear extends RscaleSpan {
 }
 
 /**
- * The calendar library can fail for some years inside the range of Temporal, because the Intl data of the
- * runtime does. A rule leaves out the dates that need such a year and goes on with the others.
+ * The calendar library can throw a RangeError for some years inside the range of Temporal, because the Intl data
+ * of the runtime does. A rule leaves out the dates that need such a year and goes on with the others.
  */
 function calculatedOr<T, U>(calculate: () => T, otherwise: U): T | U {
   try {
     return calculate();
-  } catch {
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
     return otherwise;
   }
 }
@@ -10295,7 +10296,8 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
         if (freq === 'YEARLY') return this.rscaleYear(calId, seedYear + units);
         if (freq !== 'MONTHLY') return anchor.add({days: units * unitDays});
         if (addsMonths) return anchor.add({months: units});
-      } catch {
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
         addsMonths = false;
       }
       if (anchorDay + units * unitDays > MAX_EPOCH_DAY - RSCALE_ESTIMATE_MARGIN) return null;

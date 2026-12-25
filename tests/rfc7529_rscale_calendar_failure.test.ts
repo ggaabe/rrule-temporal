@@ -102,3 +102,20 @@ test('a single RSCALE month that cannot be calculated is not moved by SKIP, and 
   spy.mockRestore();
   expect(dates('OMIT')).toEqual(['2027-05-08', '2028-04-26', '2029-04-15', '2030-04-05']);
 });
+
+test.each(['from', 'monthCode'])('an error in %s that is not a RangeError is thrown', (name) => {
+  const mistake = () => {
+    throw new TypeError('mistake');
+  };
+  if (name === 'from') vi.spyOn(PolyfillTemporal.PlainDate, 'from').mockImplementation(mistake);
+  else vi.spyOn(PolyfillTemporal.PlainDate.prototype, 'monthCode', 'get').mockImplementation(mistake);
+  try {
+    for (const freq of ['YEARLY', 'MONTHLY', 'WEEKLY', 'DAILY', 'HOURLY']) {
+      // No other test has put these years into the cache.
+      const rruleString = `DTSTART:22000101T090000Z\nRRULE:RSCALE=CHINESE;FREQ=${freq};BYMONTH=3;COUNT=1`;
+      expect(() => new RRuleTemporal({rruleString}).all()).toThrow(new TypeError('mistake'));
+    }
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
