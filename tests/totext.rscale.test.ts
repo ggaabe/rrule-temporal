@@ -29,4 +29,11 @@ describe('toText: BYMONTH with RSCALE', () => {
     expect(toText(parse('RSCALE=GREGORIAN;FREQ=YEARLY;BYMONTH=9'), 'en')).toContain('in September');
     expect(toText(parse('FREQ=YEARLY;BYMONTH=9'), 'en')).toContain('in September');
   });
+
+  test.each(['FOO', 'JAPANESE', 'BUDDHIST'])(
+    'RSCALE=%s has Gregorian dates, so its months keep their names',
+    (rscale) => {
+      expect(toText(parse(`RSCALE=${rscale};FREQ=YEARLY;BYMONTH=5`), 'en')).toContain('every year in May');
+    },
+  );
 });

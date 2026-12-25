@@ -1,5 +1,6 @@
 import {Temporal} from './temporal-impl';
 import {RRuleTemporal, allowedWeekdays, type TemporalZonedDateTime, type Weekday} from './index';
+import {rscaleCalendars} from './rscale';
 
 interface UnitStrings {
   singular: string;
@@ -795,7 +796,9 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
       list(
         byMonth,
         (m) =>
-          opts.rscale && opts.rscale !== 'GREGORIAN' ? numberedMonth(m, data) : data.monthNames[(m as number) - 1]!,
+          opts.rscale && rscaleCalendars.has(opts.rscale)
+            ? numberedMonth(m, data)
+            : data.monthNames[(m as number) - 1]!,
         data.words.and,
       ),
     );
