@@ -276,7 +276,7 @@ Leap months and BYMONTH:
   - Numeric months without `L` (e.g., `5`) match the regular month (e.g., `monthCode=M05`).
 
 Supported RSCALE coverage in this library:
-- Frequencies: all of them, in every calendar above.
+- Frequencies: all of them, in every non‑Gregorian calendar above. The points below are about these calendars. `RSCALE=GREGORIAN` rules are generated like rules without `RSCALE`, apart from `SKIP`.
 - Constraints: `BYMONTH` (including leap tokens), `BYMONTHDAY`, `BYDAY` (weekday tokens; ordinal support at monthly/yearly levels), `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`. They expand or limit as in the table of RFC 5545 section 3.3.10. For example, `BYDAY` limits the days of `BYMONTHDAY`, after `SKIP` has moved them.
 - `DAILY`: `BYMONTH`, `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO` and `BYDAY` select days in the RSCALE calendar, and `BYHOUR`/`BYMINUTE`/`BYSECOND` expand each one.
 - Sub‑daily (`HOURLY`, `MINUTELY`, `SECONDLY`):
