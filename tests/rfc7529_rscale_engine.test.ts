@@ -775,12 +775,18 @@ describe('RSCALE boundaries', () => {
     expect(rule.all().map(day)).toEqual(['2025-09-01', '2026-02-18']);
   });
 
-  test('includeDtstart does not repeat a DTSTART that matches only in the RSCALE calendar', () => {
+  test('includeDtstart does not add a DTSTART that matches only in the RSCALE calendar', () => {
     const rule = new RRuleTemporal({
-      rruleString: 'DTSTART:20250301T090000Z\nRRULE:RSCALE=ISLAMIC;FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=1;COUNT=2',
+      freq: 'YEARLY',
+      rscale: 'ISLAMIC',
+      byMonth: [9],
+      byMonthDay: [1],
+      count: 2,
+      dtstart: at('2025-03-01T09:00', 'UTC').withCalendar('gregory'),
       includeDtstart: true,
     });
-    expect(rule.all().map(day)).toEqual(['2025-03-01', '2026-02-18']);
+    // The rule generates it, as an ISO date.
+    expect(rule.all().map(String)).toEqual(['2025-03-01T09:00:00+00:00[UTC]', '2026-02-18T09:00:00+00:00[UTC]']);
   });
 
   test('day 1 belongs to its own month when BYMONTH limits BYYEARDAY', () => {
