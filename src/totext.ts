@@ -759,9 +759,10 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
     daysNormalized.length === allowedWeekdays.length &&
     allowedWeekdays.every((d) => daysNormalized.includes(d));
 
-  if (freq === 'WEEKLY' && interval === 1 && isWeekdays) {
+  const everyWeek = freq === 'WEEKLY' && interval === 1;
+  if (everyWeek && isWeekdays) {
     parts.push(data.words.weekday);
-  } else if (freq === 'WEEKLY' && interval === 1 && isEveryday) {
+  } else if (everyWeek && isEveryday) {
     parts.push(data.units.day.singular);
   } else {
     if (interval !== 1) {
@@ -771,12 +772,7 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
     }
   }
 
-  if (freq === 'WEEKLY' && textByDay && !isWeekdays && !isEveryday) {
-    parts.push(
-      data.words.on,
-      list(textByDay, (t) => formatByDayToken(t, data), data.words.and),
-    );
-  } else if (textByDay && freq !== 'WEEKLY') {
+  if (textByDay && !(everyWeek && (isWeekdays || isEveryday))) {
     parts.push(
       data.words.on,
       list(textByDay, (t) => formatByDayToken(t, data), data.words.and),

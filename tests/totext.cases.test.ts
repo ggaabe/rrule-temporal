@@ -28,6 +28,14 @@ describe('toText', () => {
     ['Every week on Monday and Wednesday', 'RRULE:FREQ=WEEKLY;BYDAY=MO,WE'],
     ['Every weekday', 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'],
     ['Every 2 weeks on Sunday', 'RRULE:INTERVAL=2;FREQ=WEEKLY'],
+    [
+      'Every 2 weeks on Monday, Tuesday, Wednesday, Thursday and Friday',
+      'RRULE:INTERVAL=2;FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+    ],
+    [
+      'Every 2 weeks on Monday, Tuesday, Wednesday, Thursday, Friday, Saturday and Sunday',
+      'RRULE:INTERVAL=2;FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
+    ],
     ['Every month', 'RRULE:FREQ=MONTHLY'],
     ['Every 6 months', 'RRULE:INTERVAL=6;FREQ=MONTHLY'],
     ['Every year', 'RRULE:FREQ=YEARLY'],
