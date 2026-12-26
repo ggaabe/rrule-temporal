@@ -106,6 +106,15 @@ describe('RRuleTemporal.toText', () => {
     expect(toText(rule)).toBe('every week on Sunday until November 10, 2012');
   });
 
+  test('until is the last day in the time zone of DTSTART', () => {
+    const rule = new RRuleTemporal({
+      rruleString: 'DTSTART;TZID=America/New_York:20250101T090000\nRRULE:FREQ=DAILY;UNTIL=20250301',
+    });
+    expect(rule.previous(new Date('2026-01-01'))?.toPlainDate().toString()).toBe('2025-03-01');
+    expect(toText(rule)).toBe('every day at 9 AM EST until March 1, 2025');
+    expect(toText(rule.toString())).toBe(toText(rule));
+  });
+
   test('yearly byyearday', () => {
     const rule = new RRuleTemporal({
       freq: 'YEARLY',

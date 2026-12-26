@@ -836,7 +836,8 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
   }
 
   if (until) {
-    parts.push(data.words.until, formatLocalizedDate(until, dateLocale));
+    // UNTIL can be stored in UTC, where it may fall on another day
+    parts.push(data.words.until, formatLocalizedDate(until.withTimeZone(opts.dtstart.timeZoneId), dateLocale));
   } else if (count !== undefined) {
     parts.push(data.words.for, count.toString(), count === 1 ? data.words.time : data.words.times);
   }
