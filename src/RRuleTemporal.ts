@@ -857,15 +857,19 @@ function parseRRuleString(
     exDate = parseDateLines(exLines, 'EXDATE', tzid ?? 'UTC', dateTimes);
     rDate = parseDateLines(rLines, 'RDATE', tzid ?? 'UTC', dateTimes);
   } else {
-    // Just RRULE or FREQ pattern - use provided dtstart
+    // RRULE or FREQ pattern, with optional EXDATE and RDATE lines - use provided dtstart
     parsedDtstart = dtstart ? normalizeZonedDateTime(dtstart, 'dtstart') : undefined;
-    rruleLine = unfoldedInput;
+    const lines = unfoldedInput.split(/\s*\n\s*/);
+    rruleLine = lines.filter((line) => !/^(EXDATE|RDATE)/i.test(line)).join('\n');
     if (parsedDtstart) {
       tzid = parsedDtstart.timeZoneId;
       dtstartValueType = 'DATE-TIME';
       dtstartHasTzid = true;
       dtstartIsUtc = parsedDtstart.timeZoneId === 'UTC';
     }
+
+    exDate = parseDateLines(lines, 'EXDATE', tzid ?? 'UTC', dateTimes);
+    rDate = parseDateLines(lines, 'RDATE', tzid ?? 'UTC', dateTimes);
   }
 
   // Parse RRULE
