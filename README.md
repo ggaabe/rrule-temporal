@@ -104,7 +104,7 @@ below. These correspond to the recurrence rule parts defined in RFC&nbsp;5545:
 | `byMinute` | Minutes to include (0&ndash;59). |
 | `bySecond` | Seconds to include (0&ndash;59). |
 | `byDay` | List of weekday codes, e.g. `["MO", "WE", "FR"]`. |
-| `byMonth` | Months of the year (1&ndash;12). |
+| `byMonth` | Months of the year (1&ndash;12, and 13 with `RSCALE=COPTIC`). |
 | `byMonthDay` | Days of the month (1&ndash;31 or negative from end). |
 | `byYearDay` | Days of the year (1&ndash;366 or negative from end). |
 | `byWeekNo` | Week numbers (1&ndash;53 or negative from the end). Weeks start on `wkst`. Week 1 contains the fourth day of the year. For `YEARLY`, `interval` and `bySetPos` use the date's calendar year even when its week belongs to another year. |
@@ -227,6 +227,9 @@ explicitly adjust invalid calendar dates as described below.
 
 This library implements the iCalendar RSCALE and SKIP extensions described in RFC 7529 for defining recurrence rules in non‑Gregorian calendars and for controlling how invalid dates are handled.
 
+- Spec: RFC 7529 — Non‑Gregorian Recurrence Rules in iCalendar
+  https://www.rfc-editor.org/rfc/rfc7529.html
+
 ### Supported Calendars
 
 | Calendar | Description                      |
@@ -235,9 +238,17 @@ This library implements the iCalendar RSCALE and SKIP extensions described in RF
 | CHINESE            | Chinese calendar                 |
 | HEBREW             | Hebrew calendar                  |
 | INDIAN             | Saka/Indian National Calendar    |
+| ISLAMIC            | Hijri calendar, Umm al-Qura (same as ISLAMIC-UMALQURA) |
+| ISLAMIC-UMALQURA   | Hijri calendar, Umm al-Qura      |
+| ISLAMIC-CIVIL      | Hijri calendar, arithmetic, civil (Friday) epoch |
+| ISLAMICC           | Deprecated name of ISLAMIC-CIVIL |
+| ISLAMIC-TBLA       | Hijri calendar, arithmetic, astronomical (Thursday) epoch |
+| COPTIC             | Coptic calendar, 13 months       |
 
-- Spec: RFC 7529 — Non‑Gregorian Recurrence Rules in iCalendar
-  https://www.rfc-editor.org/rfc/rfc7529.html
+Hijri calendars:
+- `RSCALE=ISLAMIC` means Umm al-Qura. CLDR leaves the variant of the plain name open; `java.time` resolves it the same way.
+- Umm al-Qura months are tabulated for AH 1300 to 1600 (1882 to 2174). Outside those years the civil calendar is used.
+- All of these dates are calculated. Where a month begins with a local moon sighting, the observed date can differ, usually by a day.
 
 What RSCALE does:
 - Extends `RRULE` with `RSCALE=<calendar>` to choose the calendar used for recurrence generation while keeping DTSTART/RECURRENCE‑ID/RDATE/EXDATE in Gregorian.
@@ -250,8 +261,14 @@ What SKIP does:
   - `BACKWARD`: move to the previous valid day/month (e.g., Feb 28).
   - `FORWARD`: move to the next valid day/month (e.g., Mar 1).
 - RFC 7529 defines the evaluation order; notably, SKIP may apply after `BYMONTH` (invalid month) and after `BYMONTHDAY` (invalid day). If SKIP changes the month and that leads to an invalid day‑of‑month, SKIP is re‑applied for the day step.
+- With `FREQ=YEARLY` in the Hijri and Coptic calendars, `SKIP` also moves a `BYYEARDAY` that the year does not have, before `BYDAY` limits it:
+  - A day after the end of the year (e.g., `355` in a 354‑day year) becomes the last day of the year with `BACKWARD`, and the first day of the next year with `FORWARD`.
+  - A day before the start of the year (e.g., `-355`) becomes the last day of the previous year with `BACKWARD`, and the first day of the year with `FORWARD`.
+  - The day is omitted when the rule also has `BYMONTH`, `BYMONTHDAY` or `BYWEEKNO`. The other calendars always omit it.
+- A `BYWEEKNO` week that the year does not have is always omitted.
 
 Leap months and BYMONTH:
+- `BYMONTH` accepts the calendar’s own month numbers: 1 to 12, and 13 with `RSCALE=COPTIC`.
 - `BYMONTH` accepts leap‑month tokens with an `L` suffix (e.g., `5L`) under RSCALE. These are matched against the target calendar’s `monthCode` (e.g., Chinese `M06L`, Hebrew `M05L`).
 - Example tokens:
   - Chinese: `5L` matches `monthCode=M05L` (leap 5th) or `M06L` depending on calendar system; we match by the numeric part + `L` via `monthCode`.
@@ -259,12 +276,17 @@ Leap months and BYMONTH:
   - Numeric months without `L` (e.g., `5`) match the regular month (e.g., `monthCode=M05`).
 
 Supported RSCALE coverage in this library:
-- Frequencies: `YEARLY`, `MONTHLY`, `WEEKLY` with Chinese/Hebrew calendars.
-- Constraints: `BYMONTH` (including leap tokens), `BYMONTHDAY`, `BYDAY` (weekday tokens; ordinal support at monthly/yearly levels), `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`.
-- Sub‑daily (`DAILY`, `HOURLY`, `MINUTELY`) behavior:
-  - The engine first filters eligible calendar days using `BYWEEKNO`, `BYYEARDAY`, `BYMONTH`, `BYMONTHDAY`, and simple `BYDAY` (weekday codes). Then it expands times via `BYHOUR`/`BYMINUTE`/`BYSECOND`.
-  - For `HOURLY`/`MINUTELY`, INTERVAL alignment is based on elapsed real hours/minutes since `DTSTART`. Occurrences are kept when the elapsed units are multiples of `INTERVAL`.
-  - Ordinal `BYDAY` (e.g., `1MO`, `-1SU`) is not interpreted at sub‑daily RSCALE levels; use `MONTHLY`/`YEARLY` for these.
+- Frequencies: all of them, in every non‑Gregorian calendar above. The points below are about these calendars.
+  - `RSCALE=GREGORIAN` rules with `FREQ=DAILY`, `WEEKLY`, `MONTHLY` or `YEARLY` are generated like rules without `RSCALE`, apart from `SKIP`.
+  - `HOURLY`, `MINUTELY` and `SECONDLY` rules with `BY*` parts can give other times with `RSCALE=GREGORIAN` than without it. For example, with `DTSTART` at 01:30, `FREQ=HOURLY;BYDAY=TU` gives 00:30, 01:30 and so on, but 00:00, 01:00 and so on with `RSCALE=GREGORIAN`.
+- Constraints: `BYMONTH` (including leap tokens), `BYMONTHDAY`, `BYDAY` (weekday tokens; ordinal support at monthly/yearly levels), `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`. They expand or limit as in the table of RFC 5545 section 3.3.10. For example, `BYDAY` limits the days of `BYMONTHDAY`, after `SKIP` has moved them.
+- `MONTHLY` ignores `BYYEARDAY` and `BYWEEKNO`, and `WEEKLY` ignores `BYMONTHDAY`. RFC 5545 does not allow these combinations, and `strict` rejects them.
+- `DAILY`: `BYMONTH`, `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO` and `BYDAY` select days in the RSCALE calendar, and `BYHOUR`/`BYMINUTE`/`BYSECOND` expand each one.
+- Sub‑daily (`HOURLY`, `MINUTELY`, `SECONDLY`):
+  - Every `INTERVAL` step of elapsed time since `DTSTART` that falls on a selected day is an occurrence, so `FREQ=HOURLY;BYMONTH=9` gives every hour of the month.
+  - `BYHOUR`, `BYMINUTE` and `BYSECOND` limit the steps when they are at or above the frequency’s unit, and expand each step when they are below it. `BYSETPOS` selects within one hour, minute or second.
+  - Times, including those around DST changes, are the same as for the Gregorian rule without the calendar parts.
+- Ordinal `BYDAY` (e.g., `1MO`, `-1SU`) is for `MONTHLY`/`YEARLY` only. At other frequencies the ordinal is ignored.
 
 Examples
 
@@ -280,6 +302,18 @@ Hebrew New Year (Tishrei 1) — using BYYEARDAY=1 in Hebrew calendar:
 ```ics
 DTSTART;TZID=UTC:20230916T090000
 RRULE:RSCALE=HEBREW;FREQ=YEARLY;BYYEARDAY=1;BYHOUR=9
+```
+
+Every day of Ramadan, and the first day of the 13th Coptic month:
+
+```ics
+DTSTART;TZID=Africa/Cairo:20250301T090000
+RRULE:RSCALE=ISLAMIC;FREQ=DAILY;BYMONTH=9
+```
+
+```ics
+DTSTART;TZID=Africa/Cairo:20250906T090000
+RRULE:RSCALE=COPTIC;FREQ=YEARLY;BYMONTH=13;BYMONTHDAY=1
 ```
 
 Feb 29 birthday — SKIP strategies:
@@ -302,7 +336,7 @@ RRULE:RSCALE=GREGORIAN;FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29;SKIP=FORWARD
 Notes
 - SKIP MUST NOT be present unless RSCALE is present (per RFC 7529).
 - Default SKIP is `OMIT` when RSCALE is present.
-- This library surfaces `RSCALE`/`SKIP` in `toText()` at the end of the description: e.g., `(RSCALE=HEBREW;SKIP=OMIT)`.
+- This library surfaces `RSCALE`/`SKIP` in `toText()` at the end of the description: e.g., `(RSCALE=HEBREW;SKIP=OMIT)`. It names the months of non‑Gregorian calendars by number (`month 9`).
 
 ## API
 
@@ -493,7 +527,7 @@ Both approaches preserve the original calendar, time-zone and nanosecond accurac
 
 #### Non-Gregorian RSCALE rules
 
-RFC 7529 `RSCALE` rules (Chinese, Hebrew, Indian) always compute calendar
+RFC 7529 `RSCALE` rules in a non-Gregorian calendar always compute calendar
 math with the bundled polyfill, even when native Temporal is active:
 implementations disagree on non-ISO calendar details (for example V8 numbers
 Chinese calendar years in a continuous era), and recurrence results must not
