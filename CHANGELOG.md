@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added Hijri and Coptic recurrence calendars ([#176](https://github.com/ggaabe/rrule-temporal/pull/176)).
+  `RSCALE=ISLAMIC` selects Umm al-Qura. Earlier versions treated these
+  calendars as Gregorian.
+- Corrected how Hebrew, Chinese and Indian rules combine calendar filters.
+  For example, `BYMONTHDAY=1,2,3;BYDAY=TU` now selects only Tuesdays among
+  those three days. Hebrew and Chinese rules also retain day numbers through
+  385 and week numbers through 55. These corrections can change existing
+  schedules. See the [calendar notes](README.md#supported-calendars).
 - Fixed `EXDATE` and `RDATE` handling when `dtstart` is supplied separately.
   Dates from the string and the options now work together ([#180](https://github.com/ggaabe/rrule-temporal/pull/180)).
 - Fixed round trips for fixed-offset time zones such as `+05:30`, including

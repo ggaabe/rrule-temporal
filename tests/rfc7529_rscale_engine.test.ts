@@ -440,6 +440,32 @@ describe('RSCALE BYSETPOS at the last position that a period can have', () => {
   });
 });
 
+describe('RSCALE years with a leap month', () => {
+  // Hebrew 5787 has 385 days, Chinese 2025 has 384. Both have 55 Monday-based weeks.
+  test.each([
+    ['HEBREW', '20260912', 'BYYEARDAY=385', '2027-10-01'],
+    ['HEBREW', '20260912', 'BYYEARDAY=-385', '2026-09-12'],
+    ['HEBREW', '20260912', 'BYWEEKNO=55;BYDAY=MO', '2027-09-27'],
+    ['HEBREW', '20260912', 'BYWEEKNO=-55;BYDAY=MO', '2026-09-14'],
+    ['CHINESE', '20250129', 'BYYEARDAY=384', '2026-02-16'],
+    ['CHINESE', '20250129', 'BYWEEKNO=55;BYDAY=MO', '2026-02-09'],
+  ])('%s keeps %s with %s', (scale, start, filter, expected) => {
+    const rule = parse(`RSCALE=${scale};FREQ=YEARLY;COUNT=1;${filter}`, `${start}T090000`, 'UTC');
+    expect(rule.toString()).toContain(filter.split(';')[0]);
+    const query = at(`${expected}T09:00`, 'UTC');
+    expect(rule.all().map(day)).toEqual([expected]);
+    expect(day(rule.next(query, true))).toBe(expected);
+    expect(day(rule.previous(query, true))).toBe(expected);
+    expect(rule.between(query, query, true).map(day)).toEqual([expected]);
+  });
+
+  test('keeps the existing limits on Gregorian day and week numbers', () => {
+    const rule = parse('FREQ=YEARLY;BYYEARDAY=366,367;BYWEEKNO=53,54');
+    expect(rule.options().byYearDay).toEqual([366]);
+    expect(rule.options().byWeekNo).toEqual([53]);
+  });
+});
+
 describe('RSCALE BYWEEKNO weeks that cross a new year', () => {
   // Such a week depends on the length of the year before or after.
   const between = (rrule: string, dtstart: string, from: string, to: string) =>

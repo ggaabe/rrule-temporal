@@ -624,9 +624,9 @@ interface ManualOptions<TOutput extends TemporalZonedDateTimeInput = TemporalZon
   byMonth?: Array<number | string>;
   /** BYMONTHDAY: days of the month (1..31 or negative from end) */
   byMonthDay?: number[];
-  /** BYYEARDAY: days of the year (1..366 or negative from end) */
+  /** BYYEARDAY: days of the year (1..366, up to 385 with a leap month, or negative from end) */
   byYearDay?: number[];
-  /** BYWEEKNO: ISO week numbers (1..53 or negative from end) */
+  /** BYWEEKNO: week numbers (1..53, up to 55 with a leap month, or negative from end) */
   byWeekNo?: number[];
   /** BYSETPOS: select n-th occurrence(s) after other filters */
   bySetPos?: number[];
@@ -1402,8 +1402,12 @@ export class RRuleTemporal<TOutput extends TemporalZonedDateTimeInput = Temporal
       opts.skip = 'OMIT';
     }
     opts.byMonthDay = this.sanitizeNumericArray(opts.byMonthDay, -31, 31, false, false);
-    opts.byYearDay = this.sanitizeNumericArray(opts.byYearDay, -366, 366, false, false);
-    opts.byWeekNo = this.sanitizeNumericArray(opts.byWeekNo, -53, 53, false, false);
+    // RFC 7529 §4 allows larger day and week numbers in calendars with leap months.
+    // Dropping the only selector here would turn a sparse rule into an unrestricted one.
+    const maxYearDay = opts.rscale === 'HEBREW' || opts.rscale === 'CHINESE' ? RSCALE_MAX_YEAR_DAYS : 366;
+    const maxWeek = Math.ceil(maxYearDay / 7);
+    opts.byYearDay = this.sanitizeNumericArray(opts.byYearDay, -maxYearDay, maxYearDay);
+    opts.byWeekNo = this.sanitizeNumericArray(opts.byWeekNo, -maxWeek, maxWeek);
     opts.byHour = this.sanitizeNumericArray(opts.byHour, 0, 23, true, true);
     opts.byMinute = this.sanitizeNumericArray(opts.byMinute, 0, 59, true, true);
     opts.bySecond = this.sanitizeNumericArray(opts.bySecond, 0, 59, true, true);

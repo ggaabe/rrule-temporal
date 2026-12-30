@@ -82,9 +82,12 @@ function dateFields(rng: Rng, scale: string, freq: string): Parts {
     );
   }
   if (rng() < 0.4 && freq !== 'WEEKLY') parts.BYMONTHDAY = some(rng, 4, () => signed(rng, 30));
-  if (freq === 'YEARLY' && rng() < 0.15) parts.BYYEARDAY = some(rng, 5, () => signed(rng, 366));
+  const leapMonths = scale === 'HEBREW' || scale === 'CHINESE';
+  if (freq === 'YEARLY' && rng() < 0.15) parts.BYYEARDAY = some(rng, 5, () => signed(rng, leapMonths ? 385 : 366));
   if (freq === 'YEARLY' && !parts.BYYEARDAY && rng() < 0.2) {
-    parts.BYWEEKNO = some(rng, 3, () => pick(rng, [1, 2, 20, 50, 51, 52, 53, -1, -2, -51]));
+    const weeks = [1, 2, 20, 50, 51, 52, 53, -1, -2, -51];
+    if (leapMonths) weeks.push(54, 55, -54, -55);
+    parts.BYWEEKNO = some(rng, 3, () => pick(rng, weeks));
   }
   if (rng() < 0.45) {
     const ordinals = (freq === 'YEARLY' || freq === 'MONTHLY') && !parts.BYWEEKNO && rng() < 0.5;
