@@ -1,3 +1,4 @@
+import {expectedLocaleText} from './helpers';
 import {RRuleTemporal} from '../src';
 import {toText} from '../src/totext';
 import {Temporal} from '../src/temporal-impl';
@@ -14,10 +15,6 @@ function make(ruleStr: string): RRuleTemporal {
   const dt = dtstart.toPlainDateTime().toString().replace(/[-:]/g, '');
   const ics = `DTSTART;TZID=${dtstart.timeZoneId}:${dt}\n${ruleStr}`;
   return new RRuleTemporal({rruleString: ics});
-}
-
-function normalizeYueHantDayPeriods(text: string): string {
-  return text.replace(/上晝/g, '上午').replace(/下晝/g, '下午');
 }
 
 const cases = [
@@ -212,15 +209,7 @@ describe('toText i18n basic cases', () => {
       }
 
       const rule = make(ruleStr);
-      const actual = toText(rule, lang).toLowerCase();
-      const expectedText = text.toLowerCase();
-
-      if (lang === 'yue-Hant') {
-        expect(normalizeYueHantDayPeriods(actual)).toBe(normalizeYueHantDayPeriods(expectedText));
-        return;
-      }
-
-      expect(actual).toBe(expectedText);
+      expect(toText(rule, lang).toLowerCase()).toBe(expectedLocaleText(text, lang).toLowerCase());
     });
   }
 });

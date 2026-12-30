@@ -41,6 +41,30 @@ describe('DTSTART separation (RFC 5545 compliance)', () => {
     expect(withDtstart.all().map(String)).toEqual(rule.all().map(String));
   });
 
+  it('merges folded and floating date lines with options across a DST change', () => {
+    const start = Temporal.ZonedDateTime.from('2025-03-08T09:00[America/New_York]');
+    const rule = new RRuleTemporal({
+      dtstart: start,
+      strict: true,
+      rruleString: [
+        'EXDATE:20250309T090000',
+        'RRULE:FREQ=DAILY;COUNT=3',
+        'RDATE;TZID="+05:30":20250311T090000,',
+        ' 20250312T090000',
+      ].join('\r\n'),
+      exDate: [start.add({days: 2})],
+      rDate: [start.add({days: 5})],
+    });
+    const instants = (r: RRuleTemporal) => r.all().map((d) => d.toInstant().toString());
+    expect(instants(rule)).toEqual([
+      '2025-03-08T14:00:00Z',
+      '2025-03-11T03:30:00Z',
+      '2025-03-12T03:30:00Z',
+      '2025-03-13T13:00:00Z',
+    ]);
+    expect(instants(new RRuleTemporal({rruleString: rule.toString()}))).toEqual(instants(rule));
+  });
+
   it('should throw error when no dtstart is provided', () => {
     expect(() => {
       new RRuleTemporal({

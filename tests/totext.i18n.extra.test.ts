@@ -1,13 +1,10 @@
+import {expectedLocaleText} from './helpers';
 import {RRuleTemporal} from '../src';
 import {toText} from '../src/totext';
 import {Temporal} from '../src/temporal-impl';
 
 function zdt(y: number, m: number, d: number, h: number, tz = 'UTC') {
   return Temporal.ZonedDateTime.from({year: y, month: m, day: d, hour: h, minute: 0, timeZone: tz});
-}
-
-function normalizeYueHantDayPeriods(text: string): string {
-  return text.replace(/上晝/g, '上午').replace(/下晝/g, '下午');
 }
 
 const expected = {
@@ -153,15 +150,7 @@ describe('toText i18n advanced cases', () => {
         throw new Error(`Missing expected text for locale ${lang}`);
       }
 
-      const actual = toText(rule, lang).toLowerCase();
-      const expectedText = text.toLowerCase();
-
-      if (lang === 'yue-Hant') {
-        expect(normalizeYueHantDayPeriods(actual)).toBe(normalizeYueHantDayPeriods(expectedText));
-        return;
-      }
-
-      expect(actual).toBe(expectedText);
+      expect(toText(rule, lang).toLowerCase()).toBe(expectedLocaleText(text, lang).toLowerCase());
     });
   }
 });

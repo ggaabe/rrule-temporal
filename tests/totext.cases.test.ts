@@ -55,9 +55,14 @@ describe('toText', () => {
   ];
 
   test.each([
-    ['de', 'am 2. letzten Freitag'],
-    ['es', 'en 2º último viernes'],
-    ['fr', 'le 2e dernier vendredi'],
+    ['de', 'am vorletzten Freitag'],
+    ['es', 'en penúltimo viernes'],
+    ['fr', "l'avant-dernier vendredi"],
+    ['zh-Hans', '倒数第2 星期五'],
+    ['yue-Hant', '倒數第2 星期五'],
+    ['ar', 'الثاني من النهاية'],
+    ['he', 'שני מהסוף'],
+    ['hi', 'अंत से 2वां'],
   ])('counts from the end in %s', (locale, text) => {
     expect(toText(make('RRULE:FREQ=MONTHLY;BYDAY=-2FR'), locale)).toContain(text);
   });

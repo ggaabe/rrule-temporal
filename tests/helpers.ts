@@ -1,6 +1,16 @@
 import {Temporal} from '../src/temporal-impl';
 import {RRuleOptions, RRuleTemporal} from '../src';
 
+// ICU 77 and 78 use different Cantonese day periods. Check the actual runtime's
+// choice so that accidentally formatting Cantonese as Mandarin still fails.
+export function expectedLocaleText(text: string, locale: string): string {
+  if (locale !== 'yue-Hant') return text;
+  const formatter = new Intl.DateTimeFormat(locale, {hour: 'numeric', timeZone: 'UTC'});
+  const period = (hour: number) =>
+    formatter.formatToParts(Date.UTC(2025, 0, 1, hour)).find((part) => part.type === 'dayPeriod')!.value;
+  return text.replace(/上晝/g, period(10)).replace(/下晝/g, period(17));
+}
+
 export function zdt(y: number, m: number, d: number, h: number = 0, tz = 'America/New_York') {
   return Temporal.ZonedDateTime.from({
     year: y,

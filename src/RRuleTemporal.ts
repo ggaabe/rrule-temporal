@@ -728,7 +728,13 @@ function parseIcsDatePropertyLine(
   for (; colonIndex < line.length; colonIndex++) {
     const char = line[colonIndex];
     if (char === '"') quoted = !quoted;
-    else if (char === ':' && !quoted) break;
+    else if (char === ':' && !quoted) {
+      // Older toString() output used an unquoted TZID=+HH:MM before the delimiter.
+      if (/;TZID=[+-]\d{2}$/i.test(line.slice(0, colonIndex)) && /^\d{2}[:;]/.test(line.slice(colonIndex + 1))) {
+        continue;
+      }
+      break;
+    }
   }
   if (colonIndex === line.length) return null;
 
@@ -835,8 +841,7 @@ function parseRRuleString(
   let dtstartHasTzid = false;
   let dtstartIsUtc = false;
   let rruleLine: string;
-  let exDate: Temporal.ZonedDateTime[] = [];
-  let rDate: Temporal.ZonedDateTime[] = [];
+  let dateLines: string[] = [];
   const dateTimes = new Set<bigint>();
 
   if (/^DTSTART/im.test(unfoldedInput)) {
@@ -844,8 +849,7 @@ function parseRRuleString(
     const lines = unfoldedInput.split(/\s+/);
     const dtLine = lines.find((line) => line.match(/^DTSTART/i))!;
     const rrLine = lines.find((line) => line.match(/^RRULE:/i));
-    const exLines = lines.filter((line) => line.match(/^EXDATE/i));
-    const rLines = lines.filter((line) => line.match(/^RDATE/i));
+    dateLines = lines.filter((line) => /^(EXDATE|RDATE)[:;]/i.test(line));
 
     const parsedDtLine = parseIcsDatePropertyLine(dtLine, 'DTSTART');
     if (!parsedDtLine) throw new Error('Invalid DTSTART in ICS snippet');
@@ -860,24 +864,28 @@ function parseRRuleString(
     tzid = dtTzid ?? parsedDtstart.timeZoneId ?? targetTimezone ?? tzid ?? 'UTC';
 
     rruleLine = rrLine!;
-
-    exDate = parseDateLines(exLines, 'EXDATE', tzid ?? 'UTC', dateTimes);
-    rDate = parseDateLines(rLines, 'RDATE', tzid ?? 'UTC', dateTimes);
   } else {
     // RRULE or FREQ pattern, with optional EXDATE and RDATE lines - use provided dtstart
     parsedDtstart = dtstart ? normalizeZonedDateTime(dtstart, 'dtstart') : undefined;
-    const lines = unfoldedInput.split(/\s*\n\s*/);
-    rruleLine = lines.filter((line) => !/^(EXDATE|RDATE)/i.test(line)).join('\n');
+    rruleLine = unfoldedInput;
+    if (unfoldedInput.includes('\n')) {
+      const ruleLines: string[] = [];
+      for (const line of unfoldedInput.split(/\r?\n/)) {
+        if (/^(EXDATE|RDATE)[:;]/i.test(line)) dateLines.push(line.trim());
+        else ruleLines.push(line.trim());
+      }
+      rruleLine = ruleLines.join('\n');
+    }
     if (parsedDtstart) {
       tzid = parsedDtstart.timeZoneId;
       dtstartValueType = 'DATE-TIME';
       dtstartHasTzid = true;
       dtstartIsUtc = parsedDtstart.timeZoneId === 'UTC';
     }
-
-    exDate = parseDateLines(lines, 'EXDATE', tzid ?? 'UTC', dateTimes);
-    rDate = parseDateLines(lines, 'RDATE', tzid ?? 'UTC', dateTimes);
   }
+
+  const exDate = parseDateLines(dateLines, 'EXDATE', tzid ?? 'UTC', dateTimes);
+  const rDate = parseDateLines(dateLines, 'RDATE', tzid ?? 'UTC', dateTimes);
 
   // Parse RRULE
   const parts = rruleLine ? rruleLine.replace(/^RRULE:/i, '').split(';') : [];

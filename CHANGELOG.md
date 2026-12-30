@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fixed `EXDATE` and `RDATE` handling when `dtstart` is supplied separately.
+  Dates from the string and the options now work together ([#180](https://github.com/ggaabe/rrule-temporal/pull/180)).
+- Fixed round trips for fixed-offset time zones such as `+05:30`, including
+  strings saved by earlier versions ([#175](https://github.com/ggaabe/rrule-temporal/pull/175)).
+- `toText()` now keeps weekdays on multi-week schedules, shows the `UNTIL`
+  date in the start time zone, and distinguishes negative positions such as
+  the last and second-to-last Friday ([#177](https://github.com/ggaabe/rrule-temporal/pull/177),
+  [#178](https://github.com/ggaabe/rrule-temporal/pull/178), [#179](https://github.com/ggaabe/rrule-temporal/pull/179)).
+
 ## 2.3.2 (2026-12-14)
 
 - Fixed yearly rules with `BYWEEKNO` losing matching dates in early January

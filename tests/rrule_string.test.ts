@@ -81,6 +81,12 @@ describe('String parsing tests', () => {
     assertDates({rule}, ['2026-03-07T03:30:00.000Z', '2026-03-09T12:30:00.000Z']);
   });
 
+  it('reads unquoted fixed offsets saved by older versions and quotes them on output', () => {
+    const rule = parse('DTSTART;TZID=-03:30:20260307T090000\nRRULE:FREQ=DAILY;COUNT=1');
+    assertDates({rule}, ['2026-03-07T12:30:00.000Z']);
+    expect(rule.toString()).toContain('DTSTART;TZID="-03:30":20260307T090000');
+  });
+
   it('testStrType', () => {
     const rruleString = 'DTSTART:19970902T090000\nRRULE:FREQ=YEARLY;COUNT=3';
     expect(parse(rruleString)).toBeInstanceOf(RRuleTemporal);

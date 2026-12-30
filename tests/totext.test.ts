@@ -1,3 +1,4 @@
+import {expectedLocaleText} from './helpers';
 import {RRuleTemporal} from '../src';
 import {toText} from '../src/totext';
 import {Temporal} from '../src/temporal-impl';
@@ -11,10 +12,6 @@ function zdt(y: number, m: number, d: number, h: number, tz = 'UTC') {
     minute: 0,
     timeZone: tz,
   });
-}
-
-function hasYueHantMorningText(text: string): boolean {
-  return text.includes('上晝10時') || text.includes('上午10時');
 }
 
 describe('RRuleTemporal.toText', () => {
@@ -119,6 +116,17 @@ describe('RRuleTemporal.toText', () => {
     expect(toText(rule.toString())).toBe(toText(rule));
   });
 
+  test('formats a UTC cutoff on the next day in a fixed-offset zone', () => {
+    const rule = new RRuleTemporal({
+      dtstart: zdt(2025, 1, 1, 1, '+05:30'),
+      freq: 'DAILY',
+      until: Temporal.ZonedDateTime.from('2025-01-02T20:00[UTC]'),
+    });
+    const text = toText(rule, 'en-US', {includeDtstart: true});
+    expect(text).toContain('starting from January 1, 2025 until January 3, 2025');
+    expect(toText(rule.toString(), 'en-US', {includeDtstart: true})).toBe(text);
+  });
+
   test('yearly byyearday', () => {
     const rule = new RRuleTemporal({
       freq: 'YEARLY',
@@ -203,14 +211,14 @@ describe('RRuleTemporal.toText', () => {
     expect(text).toContain('2:30'); // Should not display 3:30
   });
 
-  test('yue-Hant and zh-Hant intentionally use different day-period wording', () => {
+  test('yue-Hant and zh-Hant use their respective day-period wording', () => {
     const rule = new RRuleTemporal({
       freq: 'DAILY',
       byHour: [10],
       dtstart: zdt(2025, 1, 1, 0),
     });
 
-    expect(hasYueHantMorningText(toText(rule, 'yue-Hant', {excludeTzAbbreviation: true}))).toBe(true);
+    expect(toText(rule, 'yue-Hant', {excludeTzAbbreviation: true})).toContain(expectedLocaleText('上晝10時', 'yue-Hant'));
     expect(toText(rule, 'zh-Hant', {excludeTzAbbreviation: true})).toContain('上午10時');
   });
 });
