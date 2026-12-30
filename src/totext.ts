@@ -617,7 +617,9 @@ function defaultOrdinal(n: number): string {
 }
 
 function ordinal(n: number, locale: LocaleData): string {
-  return locale.ordinal ? locale.ordinal(n) : defaultOrdinal(n);
+  const format = locale.ordinal ?? defaultOrdinal;
+  // -1 is "last" and -2 "2nd last"
+  return n < -1 ? `${format(-n)} ${format(-1)}` : format(n);
 }
 
 function list(arr: (string | number)[], mapFn: (x: string | number) => string = (x) => `${x}`, final: string): string {

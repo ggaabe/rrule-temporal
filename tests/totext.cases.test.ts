@@ -38,6 +38,11 @@ describe('toText', () => {
     ],
     ['Every month', 'RRULE:FREQ=MONTHLY'],
     ['Every 6 months', 'RRULE:INTERVAL=6;FREQ=MONTHLY'],
+    ['Every month on last Friday', 'RRULE:FREQ=MONTHLY;BYDAY=-1FR'],
+    ['Every month on 2nd last Friday', 'RRULE:FREQ=MONTHLY;BYDAY=-2FR'],
+    ['Every month on the 1st, 3rd last and last day of the month', 'RRULE:FREQ=MONTHLY;BYMONTHDAY=1,-3,-1'],
+    ['Every month on Tuesday and Thursday on the 2nd last instance', 'RRULE:FREQ=MONTHLY;BYDAY=TU,TH;BYSETPOS=-2'],
+    ['Every year on the 100th last day of the year', 'RRULE:FREQ=YEARLY;BYYEARDAY=-100'],
     ['Every year', 'RRULE:FREQ=YEARLY'],
     ['Every year on 1st Friday', 'RRULE:FREQ=YEARLY;BYDAY=+1FR'],
     ['Every year on 13th Friday', 'RRULE:FREQ=YEARLY;BYDAY=+13FR'],
@@ -48,6 +53,14 @@ describe('toText', () => {
       'RRULE:FREQ=WEEKLY;BYDAY=TU,TH;BYHOUR=9,15;BYMINUTE=30',
     ],
   ];
+
+  test.each([
+    ['de', 'am 2. letzten Freitag'],
+    ['es', 'en 2º último viernes'],
+    ['fr', 'le 2e dernier vendredi'],
+  ])('counts from the end in %s', (locale, text) => {
+    expect(toText(make('RRULE:FREQ=MONTHLY;BYDAY=-2FR'), locale)).toContain(text);
+  });
 
   test.each(cases)('%s', (text, ruleStr) => {
     const rule = make(ruleStr);
