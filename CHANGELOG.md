@@ -1,15 +1,17 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 (2026-12-30)
 
 - Added Hijri and Coptic recurrence calendars ([#176](https://github.com/ggaabe/rrule-temporal/pull/176)).
-  `RSCALE=ISLAMIC` selects Umm al-Qura. Earlier versions treated these
-  calendars as Gregorian.
+  `RSCALE=ISLAMIC` selects Umm al-Qura. Calculated dates can differ from
+  local moon sightings. Coptic rules can select the 13th month with
+  `BYMONTH=13`. Earlier versions treated these calendars as Gregorian.
 - Corrected how Hebrew, Chinese and Indian rules combine calendar filters.
   For example, `BYMONTHDAY=1,2,3;BYDAY=TU` now selects only Tuesdays among
   those three days. Hebrew and Chinese rules also retain day numbers through
-  385 and week numbers through 55. These corrections can change existing
-  schedules. See the [calendar notes](README.md#supported-calendars).
+  385 and week numbers through 55, including positions counted from the end
+  of the year. These corrections can change existing schedules. See the
+  [calendar notes](README.md#supported-calendars).
 - Fixed `EXDATE` and `RDATE` handling when `dtstart` is supplied separately.
   Dates from the string and the options now work together ([#180](https://github.com/ggaabe/rrule-temporal/pull/180)).
 - Fixed round trips for fixed-offset time zones such as `+05:30`, including
@@ -18,6 +20,9 @@
   date in the start time zone, and distinguishes negative positions such as
   the last and second-to-last Friday ([#177](https://github.com/ggaabe/rrule-temporal/pull/177),
   [#178](https://github.com/ggaabe/rrule-temporal/pull/178), [#179](https://github.com/ggaabe/rrule-temporal/pull/179)).
+- `toText()` now uses month numbers for supported non-Gregorian calendars
+  and leap months. For example, a Coptic rule with `BYMONTH=13` reads
+  “in month 13”.
 
 ## 2.3.2 (2026-12-14)
 
