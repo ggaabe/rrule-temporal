@@ -14,7 +14,7 @@ The Node 26 head-to-head with RRule.js verifies every returned instant before ti
 
 ## Checking a PR against its base
 
-PR Checks builds both commits on the same runner and compares their public package
+On pull requests, CI builds both commits on the same runner and compares their public package
 entry points on Node 24 and 26. To reproduce it, run `npm ci` in each checkout,
 then run this command from the candidate checkout with the desired Node binary.
 
