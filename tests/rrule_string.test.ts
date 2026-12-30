@@ -53,6 +53,34 @@ describe('String parsing tests', () => {
     assertDates({rule}, ['2026-03-07T14:00:00.000Z', '2026-03-08T13:00:00.000Z', '2026-03-09T13:00:00.000Z']);
   });
 
+  it.each([
+    ['+05:30', '2026-03-07T03:30:00.000Z', '2026-03-08T03:30:00.000Z'],
+    ['-03:30', '2026-03-07T12:30:00.000Z', '2026-03-08T12:30:00.000Z'],
+  ])('round-trips a recurrence in fixed-offset time zone %s', (tzid, first, second) => {
+    const rule = new RRuleTemporal({
+      dtstart: zdt(2026, 3, 7, 9, tzid),
+      freq: 'DAILY',
+      count: 2,
+    });
+    const dates = [first, second];
+
+    assertDates({rule}, dates);
+    const text = rule.toString();
+    assertDates({rule: parse(text)}, dates);
+    expect(text).toContain(`DTSTART;TZID="${tzid}":20260307T090000`);
+  });
+
+  it('parses quoted fixed offsets for DTSTART, EXDATE and RDATE', () => {
+    const rule = parse(
+      'DTSTART;TZID="+05:30":20260307T090000\r\n' +
+        'RRULE:FREQ=DAILY;COUNT=2\r\n' +
+        'EXDATE;TZID="+05:30":20260308T090000\r\n' +
+        'RDATE;TZID="-03:30":20260309T090000',
+    );
+
+    assertDates({rule}, ['2026-03-07T03:30:00.000Z', '2026-03-09T12:30:00.000Z']);
+  });
+
   it('testStrType', () => {
     const rruleString = 'DTSTART:19970902T090000\nRRULE:FREQ=YEARLY;COUNT=3';
     expect(parse(rruleString)).toBeInstanceOf(RRuleTemporal);
