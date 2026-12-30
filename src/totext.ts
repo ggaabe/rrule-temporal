@@ -47,6 +47,7 @@ interface LocaleData {
     starting_from: string;
   };
   ordinal?: (n: number) => string;
+  fromEnd?: (position: number, formatted: string) => string;
 }
 
 const en: LocaleData = {
@@ -173,6 +174,7 @@ const de: LocaleData = {
     if (n < 0) return 'letzten';
     return `${Math.abs(n)}.`;
   },
+  fromEnd: (position) => (position === 2 ? 'vorletzten' : `${position}. von hinten`),
 };
 
 const es: LocaleData = {
@@ -229,6 +231,8 @@ const es: LocaleData = {
     starting_from: 'a partir de',
   },
   ordinal: (n: number) => (n < 0 ? 'último' : `${Math.abs(n)}º`),
+  fromEnd: (position, formatted) =>
+    position === 2 ? 'penúltimo' : position === 3 ? 'antepenúltimo' : `${formatted} desde el final`,
 };
 
 const hi: LocaleData = {
@@ -285,6 +289,7 @@ const hi: LocaleData = {
     starting_from: 'से शुरू',
   },
   ordinal: (n: number) => (n < 0 ? 'आखिरी' : `${Math.abs(n)}वां`),
+  fromEnd: (_, formatted) => `अंत से ${formatted}`,
 };
 
 const yue: LocaleData = {
@@ -328,6 +333,7 @@ const yue: LocaleData = {
     starting_from: '由',
   },
   ordinal: (n: number) => (n < 0 ? '最後' : `第${Math.abs(n)}`),
+  fromEnd: (_, formatted) => `倒數${formatted}`,
 };
 
 const ar: LocaleData = {
@@ -403,6 +409,7 @@ const ar: LocaleData = {
     };
     return map[abs] || abs.toString();
   },
+  fromEnd: (_, formatted) => `${formatted} من النهاية`,
 };
 
 const he: LocaleData = {
@@ -478,6 +485,7 @@ const he: LocaleData = {
     };
     return map[abs] || abs.toString();
   },
+  fromEnd: (_, formatted) => `${formatted} מהסוף`,
 };
 
 const zh: LocaleData = {
@@ -521,6 +529,7 @@ const zh: LocaleData = {
     starting_from: '从',
   },
   ordinal: (n: number) => (n < 0 ? '最后' : `第${Math.abs(n)}`),
+  fromEnd: (_, formatted) => `倒数${formatted}`,
 };
 
 const fr: LocaleData = {
@@ -582,6 +591,7 @@ const fr: LocaleData = {
     if (abs === 1) return '1er';
     return `${abs}e`;
   },
+  fromEnd: (position, formatted) => (position === 2 ? 'avant-dernier' : `${formatted} en partant de la fin`),
 };
 
 const ALL_LOCALES: Record<string, LocaleData> = {en, de, es, hi, yue, ar, he, zh, fr};
@@ -617,7 +627,10 @@ function defaultOrdinal(n: number): string {
 }
 
 function ordinal(n: number, locale: LocaleData): string {
-  return locale.ordinal ? locale.ordinal(n) : defaultOrdinal(n);
+  const format = locale.ordinal ?? defaultOrdinal;
+  if (n >= -1) return format(n);
+  const position = format(-n);
+  return locale.fromEnd?.(-n, position) ?? `${position} last`;
 }
 
 function list(arr: (string | number)[], mapFn: (x: string | number) => string = (x) => `${x}`, final: string): string {
@@ -675,6 +688,8 @@ function tzAbbreviation(zdt: TemporalZonedDateTime, locale: string): string {
   try {
     formatter = new Intl.DateTimeFormat(locale, options);
   } catch {
+    // Some Intl implementations (including Node 20) only accept named time zones.
+    if (/^[+-]/.test(zdt.timeZoneId)) return `GMT${zdt.timeZoneId}`;
     formatter = Intl.DateTimeFormat('en', options);
   }
 
@@ -686,8 +701,10 @@ function tzAbbreviation(zdt: TemporalZonedDateTime, locale: string): string {
 function formatLocalizedDate(zdt: TemporalZonedDateTime, locale: string): string {
   // Format via Intl directly (not Temporal's toLocaleString) so output is
   // identical whether the native Temporal or the polyfill is active.
-  const options: Intl.DateTimeFormatOptions = {dateStyle: 'long', timeZone: zdt.timeZoneId};
-  const sample = new Date(zdt.epochMilliseconds);
+  // For fixed offsets, format the local wall clock in UTC even on older Intl runtimes.
+  const fixed = /^[+-]/.test(zdt.timeZoneId);
+  const options: Intl.DateTimeFormatOptions = {dateStyle: 'long', timeZone: fixed ? 'UTC' : zdt.timeZoneId};
+  const sample = new Date(zdt.epochMilliseconds + (fixed ? zdt.offsetNanoseconds / 1e6 : 0));
   try {
     return new Intl.DateTimeFormat(locale, options).format(sample);
   } catch {
@@ -759,9 +776,10 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
     daysNormalized.length === allowedWeekdays.length &&
     allowedWeekdays.every((d) => daysNormalized.includes(d));
 
-  if (freq === 'WEEKLY' && interval === 1 && isWeekdays) {
+  const everyWeek = freq === 'WEEKLY' && interval === 1;
+  if (everyWeek && isWeekdays) {
     parts.push(data.words.weekday);
-  } else if (freq === 'WEEKLY' && interval === 1 && isEveryday) {
+  } else if (everyWeek && isEveryday) {
     parts.push(data.units.day.singular);
   } else {
     if (interval !== 1) {
@@ -771,12 +789,7 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
     }
   }
 
-  if (freq === 'WEEKLY' && textByDay && !isWeekdays && !isEveryday) {
-    parts.push(
-      data.words.on,
-      list(textByDay, (t) => formatByDayToken(t, data), data.words.and),
-    );
-  } else if (textByDay && freq !== 'WEEKLY') {
+  if (textByDay && !(everyWeek && (isWeekdays || isEveryday))) {
     parts.push(
       data.words.on,
       list(textByDay, (t) => formatByDayToken(t, data), data.words.and),
@@ -836,7 +849,8 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
   }
 
   if (until) {
-    parts.push(data.words.until, formatLocalizedDate(until, dateLocale));
+    // UNTIL can be stored in UTC, where it may fall on another day
+    parts.push(data.words.until, formatLocalizedDate(until.withTimeZone(opts.dtstart.timeZoneId), dateLocale));
   } else if (count !== undefined) {
     parts.push(data.words.for, count.toString(), count === 1 ? data.words.time : data.words.times);
   }
@@ -873,5 +887,6 @@ export function toText(input: RRuleTemporal | string, locale?: string, options: 
     parts.push(`(RSCALE=${rscale}${skip ? `;SKIP=${skip}` : ''})`);
   }
 
-  return parts.join(' ');
+  const text = parts.join(' ');
+  return data === fr ? text.replace(/\ble avant-dernier/g, "l'avant-dernier") : text;
 }

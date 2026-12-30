@@ -1,3 +1,4 @@
+import {expectedLocaleText} from './helpers';
 import {RRuleTemporal} from '../src';
 import {toText} from '../src/totext';
 import {Temporal} from '../src/temporal-impl';
@@ -145,7 +146,11 @@ describe('toText i18n advanced cases', () => {
   const rules = buildRules();
   for (const lang of Object.keys(expected) as (keyof typeof expected)[]) {
     test.each(rules.map((r, i) => [expected[lang][i], r]))('%s', (text, rule) => {
-      expect(toText(rule, lang).toLowerCase()).toBe(text?.toLowerCase());
+      if (text === undefined) {
+        throw new Error(`Missing expected text for locale ${lang}`);
+      }
+
+      expect(toText(rule, lang).toLowerCase()).toBe(expectedLocaleText(text, lang).toLowerCase());
     });
   }
 });

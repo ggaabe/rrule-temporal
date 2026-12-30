@@ -28,8 +28,21 @@ describe('toText', () => {
     ['Every week on Monday and Wednesday', 'RRULE:FREQ=WEEKLY;BYDAY=MO,WE'],
     ['Every weekday', 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'],
     ['Every 2 weeks on Sunday', 'RRULE:INTERVAL=2;FREQ=WEEKLY'],
+    [
+      'Every 2 weeks on Monday, Tuesday, Wednesday, Thursday and Friday',
+      'RRULE:INTERVAL=2;FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+    ],
+    [
+      'Every 2 weeks on Monday, Tuesday, Wednesday, Thursday, Friday, Saturday and Sunday',
+      'RRULE:INTERVAL=2;FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU',
+    ],
     ['Every month', 'RRULE:FREQ=MONTHLY'],
     ['Every 6 months', 'RRULE:INTERVAL=6;FREQ=MONTHLY'],
+    ['Every month on last Friday', 'RRULE:FREQ=MONTHLY;BYDAY=-1FR'],
+    ['Every month on 2nd last Friday', 'RRULE:FREQ=MONTHLY;BYDAY=-2FR'],
+    ['Every month on the 1st, 3rd last and last day of the month', 'RRULE:FREQ=MONTHLY;BYMONTHDAY=1,-3,-1'],
+    ['Every month on Tuesday and Thursday on the 2nd last instance', 'RRULE:FREQ=MONTHLY;BYDAY=TU,TH;BYSETPOS=-2'],
+    ['Every year on the 100th last day of the year', 'RRULE:FREQ=YEARLY;BYYEARDAY=-100'],
     ['Every year', 'RRULE:FREQ=YEARLY'],
     ['Every year on 1st Friday', 'RRULE:FREQ=YEARLY;BYDAY=+1FR'],
     ['Every year on 13th Friday', 'RRULE:FREQ=YEARLY;BYDAY=+13FR'],
@@ -40,6 +53,19 @@ describe('toText', () => {
       'RRULE:FREQ=WEEKLY;BYDAY=TU,TH;BYHOUR=9,15;BYMINUTE=30',
     ],
   ];
+
+  test.each([
+    ['de', 'am vorletzten Freitag'],
+    ['es', 'en penúltimo viernes'],
+    ['fr', "l'avant-dernier vendredi"],
+    ['zh-Hans', '倒数第2 星期五'],
+    ['yue-Hant', '倒數第2 星期五'],
+    ['ar', 'الثاني من النهاية'],
+    ['he', 'שני מהסוף'],
+    ['hi', 'अंत से 2वां'],
+  ])('counts from the end in %s', (locale, text) => {
+    expect(toText(make('RRULE:FREQ=MONTHLY;BYDAY=-2FR'), locale)).toContain(text);
+  });
 
   test.each(cases)('%s', (text, ruleStr) => {
     const rule = make(ruleStr);

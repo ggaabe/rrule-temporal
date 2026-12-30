@@ -1,10 +1,16 @@
-name: PR Checks
+name: CI
 
 on:
   pull_request:
     branches:
       - '**'
+  push:
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   performance:
@@ -12,27 +18,25 @@ jobs:
     name: performance (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
         node: ['24', '26']
     steps:
       - name: Check out the PR
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
           path: candidate
           persist-credentials: false
       - name: Check out the base
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: baseline
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -60,16 +64,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 20 and 24 run on the bundled temporal-polyfill backend; 26 ships
+        # 20, 22 and 24 run on the bundled temporal-polyfill backend; 26 ships
         # native Temporal, so it exercises the native binding end to end.
-        node-version: ['20', '24', '26']
+        node-version: ['20', '22', '24', '26']
     name: build-test (Node ${{ matrix.node-version }})
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
@@ -77,8 +81,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build
-        run: npm run build
+      - name: Build and check public types
+        run: npm run test:types
 
       - name: Run unit tests
         run: npm test
@@ -88,10 +92,10 @@ jobs:
     name: coverage
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: 'npm'
